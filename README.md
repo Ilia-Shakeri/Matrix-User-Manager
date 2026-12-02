@@ -18,10 +18,8 @@ A terminal tool for administering Matrix accounts on a self-hosted Synapse serve
 
 You need Bash, Python 3.10 or later, and access to Docker on Linux or WSL. Use a Synapse administrator token for the menu and account commands. The official Synapse container image includes the Python runtime and YAML module the tool uses to read its configuration.
 
-Clone the 2.0 development branch to follow these examples.
-
 ```bash
-git clone --branch harden-manager https://github.com/Ilia-Shakeri/Matrix-User-Manager.git
+git clone https://github.com/Ilia-Shakeri/Matrix-User-Manager.git
 cd Matrix-User-Manager
 
 ./matrix_user_manager.sh --container synapse target
