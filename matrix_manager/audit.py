@@ -8,7 +8,7 @@ import stat
 import sys
 import uuid
 
-from .runtime import ManagerError
+from .transport import ManagerError
 
 
 class AuditLog:
@@ -17,8 +17,9 @@ class AuditLog:
 
     @contextmanager
     def track(self, action, target, *, actor=None, user=None):
+        receipt = {}
         if self.path is None:
-            yield
+            yield receipt
             return
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
@@ -32,10 +33,10 @@ class AuditLog:
                 raise ManagerError("The audit log must be a private regular file (chmod 600).", 2)
             self.write(descriptor, event, "started")
             try:
-                yield
+                yield receipt
             except BaseException as error:
                 code = error.exit_code if isinstance(error, ManagerError) else None
-                status = "failed" if code in {2, 4, 5, 6} else "unknown"
+                status = error.outcome if isinstance(error, ManagerError) else "unknown"
                 try:
                     self.write(descriptor, event, status, code)
                 except ManagerError:
@@ -45,7 +46,9 @@ class AuditLog:
                 try:
                     self.write(descriptor, event, "succeeded")
                 except ManagerError:
-                    raise ManagerError("Operation succeeded. The audit receipt could not be written.", 7) from None
+                    raise ManagerError("Operation succeeded. The audit receipt could not be written.", 7,
+                                       kind="audit_receipt_failed", outcome="accepted",
+                                       result=receipt.get("result")) from None
         finally:
             with suppress(OSError):
                 os.close(descriptor)

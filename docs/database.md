@@ -8,7 +8,9 @@ Start by checking which database the tool will use.
 ./matrix_user_manager.sh --container synapse target --database
 ```
 
-Reports and backups support a single SQLite or PostgreSQL database configured in Synapse. For SQLite, pass `--sqlite-path` before the command if the config uses a relative path. For PostgreSQL, use direct connection settings or the standard `PGHOST`, `PGPORT`, `PGDATABASE`, and `PGUSER` variables in the Synapse container.
+Reports and backups support a single SQLite or PostgreSQL database configured in Synapse. SQLite overrides must identify the active file. Relative paths resolve from the running container's working directory. For PostgreSQL, use a single direct endpoint or the standard `PGHOST`, `PGPORT`, `PGDATABASE`, and `PGUSER` variables in the Synapse container.
+
+Non-loopback PostgreSQL connections use `sslmode: verify-full`. If you control an isolated Docker network that already uses a different TLS mode, confirm that exception in the menu or pass `--allow-insecure-db` explicitly. Set the CA and certificate paths where the relevant PostgreSQL client can read them.
 
 ## Read-only reports
 
@@ -19,7 +21,7 @@ Reports and backups support a single SQLite or PostgreSQL database configured in
 
 `report` accepts a single `SELECT` from `users`. You can select `name`, `admin`, `deactivated`, `creation_ts`, and `user_type`. Use `*` to select all five fields. `creation_ts` is a Unix timestamp in seconds.
 
-Use simple comparisons in `WHERE`, join them with `AND`, or use `LIKE` on text fields. Quote text with single quotes and double any single quote inside a value. The query accepts one `ORDER BY` column. The default `LIMIT` is 100 and the maximum is 500.
+Use simple comparisons in `WHERE`, join them with `AND`, or use `LIKE` on text fields. Test missing values with `IS NULL` or `IS NOT NULL`. Text matches follow the database collation and its `LIKE` behavior. Quote text with single quotes and double any single quote inside a value. The query accepts one `ORDER BY` column. The default `LIMIT` is 100 and the maximum is 500. Pass the previous result's `next_offset` as `--offset` to get the next page.
 
 The JSON response includes the columns in query order, rows as arrays, and a `truncated` flag. For example, a single matching account looks like this.
 
@@ -27,7 +29,8 @@ The JSON response includes the columns in query order, rows as arrays, and a `tr
 {
   "columns": ["name", "admin"],
   "rows": [["@alice:example.org", 0]],
-  "truncated": false
+  "truncated": false,
+  "next_offset": null
 }
 ```
 
@@ -61,7 +64,7 @@ For SQLite, run the backup from the host that can access the Synapse container.
   --directory /secure/backups
 ```
 
-For PostgreSQL, use `pg_dump` and `pg_restore` installed on the host or in an explicit client container.
+For PostgreSQL, install `psql`, `pg_dump`, and `pg_restore` on the host or in an explicit client container. Client containers also need `timeout` so backup operations end even if the caller disconnects. For a loopback or Unix-socket database, use the selected Synapse container as the client so the tools see the same local endpoint.
 
 ```bash
 ./matrix_user_manager.sh --container synapse --json backup \
@@ -69,11 +72,13 @@ For PostgreSQL, use `pg_dump` and `pg_restore` installed on the host or in an ex
   --db-user synapse_backup --db-password-file /secure/backup.password
 ```
 
-The PostgreSQL client must reach the database address shown by `target --database` and have access to any configured TLS certificate files. The backup role needs read access to the objects included in the dump. Omit `--pg-container` to use host tools.
+The PostgreSQL client must reach the database address shown by `target --database`. The tool compares the source and client cluster, database, and server before and after the dump. The backup role needs read access to the dumped objects and `EXECUTE` on `pg_catalog.pg_control_system()` to verify the cluster identity. For a network database, omit `--pg-container` to use host tools.
 
-SQLite uses its online backup API and runs an integrity check on the copy. PostgreSQL streams a compressed custom-format archive and reads it back through `pg_restore`. The tool gives the file its final name only after the check passes. The JSON result has the archive path, size in bytes, database type, and verification state.
+SQLite uses its online backup API and runs an integrity check on the copy. PostgreSQL streams a compressed custom-format archive and reads it back through `pg_restore`. Each archive has a private JSON manifest with a SHA-256 digest, source identity, timestamp, and tool version. `archive_integrity: checked` records the archive check. Use a separate restore drill to record recovery results. Compare a copied archive's `sha256sum` with its manifest before restoring.
 
 The default destination is `~/.local/state/matrix-user-manager/backups`. Use a directory that other users cannot write to. The default timeout is 300 seconds per backup or verification step. Set `--timeout` from 5 to 3600 seconds to adjust it.
+
+Set a retention period and delete expired archives together with their manifests after checking that newer recovery copies exist. Encrypt copies stored outside the trusted host and keep recovery keys separately. After a hard interruption, review any `.matrix-backup-*.partial` files after confirming that no backup is still running.
 
 ## Test a restore
 

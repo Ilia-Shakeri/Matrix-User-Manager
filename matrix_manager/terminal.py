@@ -12,7 +12,7 @@ import sys
 import tempfile
 import warnings
 
-from .runtime import ManagerError
+from .transport import ManagerError
 
 
 def private_text(path):
@@ -60,10 +60,10 @@ def confirm(message, yes=False):
         raise ManagerError("Cancelled.", 3)
 
 
-def show(value, *, machine=False):
+def show(value, *, machine=False, file=None):
     data = json.dumps(value, ensure_ascii=machine, indent=None if machine else 2)
     safe = re.sub(r"[\x7f-\x9f\u202a-\u202e\u2066-\u2069]", lambda m: f"\\u{ord(m[0]):04x}", data)
-    print(safe)
+    print(safe, file=file, flush=True)
 
 
 def select(title, options, mode):

@@ -1,18 +1,18 @@
 """Use the Synapse admin endpoints for all account changes."""
 
-import hashlib
-import hmac
 import re
+import time
 from urllib.parse import quote, urlencode
 
-from .runtime import ManagerError, synapse_request, validate_url
+from .docker import host_read
+from .transport import ManagerError, validate_url
 
 
 USER_API = "/_synapse/admin/v2/users"
-REGISTER_API = "/_synapse/admin/v1/register"
 CREATABLE = re.compile(r"[a-z0-9._=/+-]+")
 LEGACY_LOCALPART = re.compile(r"[\x21-\x39\x3b-\x7e]+")
 BEARER = re.compile(r"[a-zA-Z0-9._~+/-]+=*")
+UNCERTAIN_TRANSPORT_ERRORS = {"timeout", "connection", "invalid_response", "process_exit"}
 STATES = {
     "deactivate": ("deactivated", True), "reactivate": ("deactivated", False),
     "lock": ("locked", True), "unlock": ("locked", False),
@@ -20,23 +20,34 @@ STATES = {
 }
 
 
+def _http_reply(value):
+    if (not isinstance(value, dict) or type(value.get("status")) is not int
+            or not 100 <= value["status"] <= 599 or not isinstance(value.get("body"), dict)):
+        raise ManagerError("Unexpected HTTP response from the worker.", kind="invalid_response")
+    return value
+
+
 class APIError(ManagerError):
-    def __init__(self, status, code, method):
+    def __init__(self, status, code, method, delay=None):
         self.status = status
         self.code = code
-        if code == "M_USER_IN_USE" or status == 409:
+        if code == "M_USER_IN_USE":
             super().__init__("The user already exists.", 5)
+        elif status == 409:
+            super().__init__("Synapse reported an account state conflict.", 5)
         elif status == 404:
             super().__init__("Account or Synapse endpoint not found.", 4)
         elif status in {401, 403}:
             super().__init__("Synapse denied access. Check the administrator token and server policy.", 6)
         elif status == 429:
-            super().__init__("Synapse rate limited the request. Retry later.")
+            hint = f" Wait at least {delay / 1000:g} seconds." if type(delay) is int and 0 <= delay < 86_400_000 else ""
+            super().__init__("Synapse rate limited the request." + hint, kind="rate_limited")
         elif 400 <= status < 500:
             super().__init__(f"Synapse rejected the request (HTTP {status}). Check the input and server policy.", 2)
         else:
             note = " Check account state before retrying." if method != "GET" else ""
-            super().__init__(f"Synapse request failed (HTTP {status})." + note)
+            super().__init__(f"Synapse request failed (HTTP {status})." + note, kind="server_error",
+                             outcome="unknown" if method != "GET" else "failed")
 
 
 class Accounts:
@@ -61,13 +72,24 @@ class Accounts:
             "url": self.url, "method": method, "path": path,
             "token": self.token if authenticated else None, "body": body,
         }
-        if self.in_container:
-            response = self.target.docker.worker(self.target.container_id, {"action": "http", "request": request})
-        else:
-            response = synapse_request(**request)
+
+        def send():
+            response = self.target.worker("http", request=request) if self.in_container else host_read(request)
+            return _http_reply(response)
+
+        try:
+            response = send()
+            delay = response.get("retry_after_ms")
+            if method == "GET" and response["status"] == 429 and type(delay) is int and 0 <= delay <= 1500:
+                time.sleep(delay / 1000)
+                response = send()
+        except ManagerError as error:
+            if method != "GET" and error.kind in UNCERTAIN_TRANSPORT_ERRORS:
+                error.outcome = "unknown"
+            raise
         status, result = response["status"], response["body"]
         if not 200 <= status < 300:
-            raise APIError(status, result.get("errcode"), method)
+            raise APIError(status, result.get("errcode"), method, response.get("retry_after_ms"))
         return result
 
     def verify_admin(self):
@@ -83,6 +105,18 @@ class Accounts:
             if result.get("admin") is not True:
                 raise ManagerError("The token belongs to a non-administrator account.", 6)
         self.actor = user
+
+    def require_mutation_target(self):
+        if not self.in_container:
+            raise ManagerError("--server-url supports read operations. Use the selected container's listener for account changes.", 2)
+        if getattr(self.target, "shared_network", False):
+            raise ManagerError("Account changes require a Synapse container with its own network namespace.", 2)
+
+    def verify_active_admin(self):
+        self.verify_admin()
+        profile = self._profile(self.actor)
+        if any(profile.get(key) for key in ("deactivated", "locked", "suspended")):
+            raise ManagerError("Use an active, unrestricted administrator for account changes.", 6)
 
     def user_id(self, entered, *, create=False):
         value = entered.strip().removeprefix("@")
@@ -111,13 +145,8 @@ class Accounts:
         if profile.get(field) != expected:
             raise ManagerError("Synapse accepted the change. The account does not show the expected state.", 7)
 
-    def info(self, entered):
-        user_id = self.user_id(entered)
-        profile = self._profile(user_id)
+    def room_memberships(self, user_id):
         escaped = quote(user_id, safe="")
-        devices = self.call("GET", "/_synapse/admin/v2/users/" + escaped + "/devices").get("devices")
-        if not isinstance(devices, list):
-            raise ManagerError("Synapse returned invalid device data.")
         try:
             membership = self.call("GET", "/_synapse/admin/v1/users/" + escaped + "/memberships")
             rooms = membership.get("memberships")
@@ -130,7 +159,24 @@ class Accounts:
             rooms = dict.fromkeys(joined, "join")
         if not isinstance(rooms, dict):
             raise ManagerError("Synapse returned invalid membership data.")
-        return {"account": profile, "devices": devices, "memberships": rooms}
+        return rooms
+
+    def info(self, entered, *, include_private=False):
+        user_id = self.user_id(entered)
+        profile = self._profile(user_id)
+        escaped = quote(user_id, safe="")
+        devices = self.call("GET", "/_synapse/admin/v2/users/" + escaped + "/devices").get("devices")
+        if not isinstance(devices, list):
+            raise ManagerError("Synapse returned invalid device data.")
+        if not all(isinstance(device, dict) for device in devices):
+            raise ManagerError("Synapse returned invalid device data.")
+        if not include_private:
+            public_profile = {"name", "displayname", "avatar_url", "admin", "deactivated", "locked",
+                              "suspended", "creation_ts", "user_type", "is_guest", "erased", "approved"}
+            public_device = {"device_id", "display_name", "last_seen_ts", "user_id"}
+            profile = {key: value for key, value in profile.items() if key in public_profile}
+            devices = [{key: value for key, value in item.items() if key in public_device} for item in devices]
+        return {"account": profile, "devices": devices, "memberships": self.room_memberships(user_id)}
 
     def list_page(self, *, size=25, cursor=None, search=None, state="all"):
         if not 1 <= size <= 100:
@@ -164,18 +210,21 @@ class Accounts:
             raise ManagerError("This server uses external authentication for passwords.", 2)
 
     def create(self, entered, password, admin=False):
+        self.require_mutation_target()
         self.require_local_passwords()
         user_id = self.user_id(entered, create=True)
         localpart = user_id[1:].partition(":")[0]
-        secret = self.target.worker("registration_secret")
-        nonce = self.call("GET", REGISTER_API, authenticated=False).get("nonce")
-        if not isinstance(nonce, str) or not nonce:
-            raise ManagerError("Synapse did not issue a registration nonce.")
-        fields = (nonce, localpart, password, "admin" if admin else "notadmin")
-        digest = hmac.new(secret.encode(), "\x00".join(fields).encode(), hashlib.sha1).hexdigest()
-        result = self.call("POST", REGISTER_API, authenticated=False, body={
-            "nonce": nonce, "username": localpart, "password": password, "admin": admin, "mac": digest,
-        })
+        try:
+            response = _http_reply(self.target.worker(
+                "register", url=self.url, localpart=localpart, password=password, admin=admin,
+            ))
+        except ManagerError as error:
+            if error.kind in UNCERTAIN_TRANSPORT_ERRORS:
+                error.outcome = "unknown"
+            raise
+        status, result = response["status"], response["body"]
+        if not 200 <= status < 300:
+            raise APIError(status, result.get("errcode"), "POST")
         if result.get("user_id") != user_id:
             raise ManagerError("Registration returned an unexpected identity. Check the target account.", 7)
         if self.actor:
@@ -183,6 +232,7 @@ class Accounts:
         return {"action": "create", "user_id": user_id, "admin": admin}
 
     def change(self, action, entered, *, password=None, external_auth=False):
+        self.require_mutation_target()
         user_id = self.user_id(entered)
         if user_id == self.actor and action in {"deactivate", "lock", "suspend", "reset-password"}:
             raise ManagerError("Use another administrator for that operation on your own account.", 2)
@@ -220,4 +270,11 @@ class Accounts:
             raise ManagerError("Unknown account operation.", 2)
         if action in STATES:
             self._verify_state(user_id, *STATES[action])
-        return {"action": action, "user_id": user_id}
+        result = {"action": action, "user_id": user_id}
+        if action == "deactivate":
+            try:
+                rooms = self.room_memberships(user_id)
+                result["room_departures"] = "pending" if "join" in rooms.values() else "complete"
+            except ManagerError:
+                result["room_departures"] = "unknown"
+        return result

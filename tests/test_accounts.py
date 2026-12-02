@@ -1,3 +1,5 @@
+from contextlib import redirect_stderr
+import io
 import os
 from pathlib import Path
 import tempfile
@@ -6,8 +8,11 @@ import unittest
 from unittest.mock import Mock, patch
 
 from matrix_manager.accounts import Accounts, APIError
+from matrix_manager.cli import parser
 from matrix_manager.docker import config_paths
-from matrix_manager.runtime import config_summary, ManagerError, validate_url
+from matrix_manager.configuration import config_summary
+from matrix_manager.runtime import dispatch
+from matrix_manager.transport import ManagerError, validate_url
 from matrix_manager.terminal import private_text
 
 
@@ -87,8 +92,83 @@ class AccountsTests(unittest.TestCase):
         self.assertEqual(call.call_count, 1)
         self.assertEqual(call.call_args.args[0], "GET")
 
+    def test_host_endpoint_cannot_change_accounts(self):
+        client = Accounts(target(), "test", "https://example.test")
+        with patch.object(client, "call") as call, self.assertRaises(ManagerError):
+            client.change("lock", "demo")
+        call.assert_not_called()
+
+    def test_rate_limited_read_gets_one_retry_and_write_does_not(self):
+        limited = {"status": 429, "body": {"errcode": "M_LIMIT_EXCEEDED"}, "retry_after_ms": 10}
+        result = {"status": 200, "body": {"name": "demo"}}
+        self.accounts.target.worker = Mock(side_effect=[limited, result])
+        with patch("matrix_manager.accounts.time.sleep") as wait:
+            self.assertEqual(self.accounts.call("GET", "/test"), result["body"])
+        wait.assert_called_once_with(0.01)
+        self.accounts.target.worker = Mock(return_value=limited)
+        with self.assertRaisesRegex(APIError, "0.01 seconds"):
+            self.accounts.call("POST", "/test")
+        self.accounts.target.worker.assert_called_once()
+
+    def test_mutation_transport_failure_has_unknown_outcome(self):
+        for kind in ("timeout", "process_exit"):
+            self.accounts.target.worker = Mock(side_effect=ManagerError("interrupted", kind=kind))
+            with self.subTest(kind=kind), self.assertRaises(ManagerError) as error:
+                self.accounts.call("PUT", "/test")
+            self.assertEqual(error.exception.outcome, "unknown")
+            self.accounts.target.worker.assert_called_once()
+
+    def test_invalid_worker_result_has_an_outcome_without_a_retry(self):
+        for operation, outcome in (
+            (lambda: self.accounts.create("demo", "test-pass"), "unknown"),
+            (lambda: self.accounts.call("GET", "/test"), "failed"),
+        ):
+            self.accounts.target.worker = Mock(return_value={"status": 200, "body": None})
+            with self.assertRaises(ManagerError) as error:
+                operation()
+            self.assertEqual(error.exception.kind, "invalid_response")
+            self.assertEqual(error.exception.outcome, outcome)
+            self.accounts.target.worker.assert_called_once()
+
+    def test_info_returns_only_safe_fields_by_default(self):
+        with patch.object(self.accounts, "call", side_effect=[
+            {"name": "@demo:example.test", "threepids": ["private"]},
+            {"devices": [{"device_id": "id", "last_seen_ip": "192.0.2.1"}]},
+            {"memberships": {}},
+        ]):
+            output = self.accounts.info("demo")
+        self.assertNotIn("threepids", output["account"])
+        self.assertEqual(output["devices"], [{"device_id": "id"}])
+
+    def test_a_restricted_administrator_cannot_mutate(self):
+        self.accounts.actor = "@admin:example.test"
+        with patch.object(self.accounts, "verify_admin"), patch.object(
+            self.accounts, "_profile", return_value={"locked": True}
+        ), self.assertRaises(ManagerError) as error:
+            self.accounts.verify_active_admin()
+        self.assertEqual(error.exception.exit_code, 6)
+
 
 class SetupTests(unittest.TestCase):
+    def test_confirmation_and_admin_flags_must_be_spelled_in_full(self):
+        for flag in ("--y", "--adm"):
+            with self.subTest(flag=flag), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parser().parse_args(["create", "demo", flag])
+
+    def test_worker_refuses_drifted_config_before_requesting_synapse(self):
+        config = {"server_name": "example.test", "listeners": [
+            {"type": "http", "port": 8008, "resources": [{"names": ["client"]}]},
+        ]}
+        with patch("matrix_manager.runtime.load_config", return_value=config), patch(
+            "matrix_manager.runtime.synapse_request"
+        ) as request:
+            stamp = dispatch({"action": "summary", "config": []})["config_stamp"]
+            config["registration_shared_secret"] = "changed"
+            with self.assertRaises(ManagerError):
+                dispatch({"action": "http", "config": [], "expected_stamp": stamp,
+                          "request": {"url": "http://127.0.0.1:8008"}})
+        request.assert_not_called()
+
     def test_config_uses_explicit_or_running_paths(self):
         container = {
             "Args": ["--config-path=/custom/base.yaml", "-c", "/custom/other.yaml"],

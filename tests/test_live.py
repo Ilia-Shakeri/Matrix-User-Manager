@@ -1,6 +1,9 @@
 """Disposable integration tests run only when MATRIX_MANAGER_LIVE=1."""
 
+import base64
 from contextlib import suppress
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -11,13 +14,13 @@ import subprocess
 import sys
 import tempfile
 import time
-from types import SimpleNamespace
 import unittest
 from urllib.parse import quote
 import uuid
 
 from matrix_manager.accounts import Accounts
-from matrix_manager.runtime import ManagerError, synapse_request
+from matrix_manager.docker import Docker, Target
+from matrix_manager.transport import ManagerError, synapse_request
 
 
 SYNAPSE_IMAGE = os.getenv("MATRIX_MANAGER_SYNAPSE_IMAGE", "matrixdotorg/synapse:v1.166.0")
@@ -29,6 +32,7 @@ ADMIN_PASS = "synthetic-admin-fixture"
 SHARED = "synthetic-registration-fixture"
 PG_PASS = r"synthetic:postgres\fixture"
 REPORT_PASS = "synthetic-report-fixture"
+JWT_SECRET = "matrix-manager-disposable-synapse-jwt-test"
 
 
 def docker(*args, check=True, data=None):
@@ -71,7 +75,7 @@ class Stack:
     def psql(self, database, sql):
         return docker("exec", self.pg, "psql", "-XAt", "--set", "ON_ERROR_STOP=1", "-U", "postgres", "-d", database, "-c", sql)
 
-    def start(self, postgres=False):
+    def start(self, postgres=False, restore_from=None, jwt=False):
         config = {
             "server_name": DOMAIN, "report_stats": False, "public_baseurl": "http://127.0.0.1:8008/",
             "pid_file": "/data/homeserver.pid", "media_store_path": "/data/media_store",
@@ -80,6 +84,8 @@ class Stack:
             "listeners": [{"port": 8008, "type": "http", "tls": False, "resources": [{"names": ["client"]}]}],
             "database": {"name": "sqlite3", "args": {"database": "/data/homeserver.db"}},
         }
+        if jwt:
+            config["jwt_config"] = {"enabled": True, "secret": JWT_SECRET, "algorithm": "HS256"}
         network = []
         if postgres:
             self.start_postgres()
@@ -87,6 +93,12 @@ class Stack:
             config["database"] = {"name": "psycopg2", "args": {
                 "user": "postgres", "password": PG_PASS, "host": self.pg, "database": "synapse",
             }}
+        if restore_from:
+            if postgres:
+                docker("exec", "-i", self.pg, "pg_restore", "--exit-on-error", "--no-owner", "--no-acl",
+                       "-U", "postgres", "--dbname=synapse", data=Path(restore_from).read_bytes())
+            else:
+                shutil.copyfile(restore_from, self.directory / "homeserver.db")
         (self.directory / "homeserver.yaml").write_text(json.dumps(config), encoding="utf-8")
         docker(
             "run", "-d", "--name", self.container, "--publish", "127.0.0.1::8008", *network,
@@ -107,12 +119,8 @@ class Stack:
         else:
             logs = docker("logs", self.container, check=False)
             raise RuntimeError(f"Synapse did not start: {logs.decode(errors='replace')[-3500:]}")
-        local = SimpleNamespace(
-            metadata={"server_name": DOMAIN, "mas": False, "local_passwords": True,
-                      "listener_url": None},
-            worker=lambda action: SHARED,
-        )
-        Accounts(local, None, self.url).create(ADMIN, ADMIN_PASS, True)
+        if restore_from is None:
+            Accounts(Target.resolve(Docker(), self.container), None).create(ADMIN, ADMIN_PASS, True)
         self.token_file = self.private("token", self.login(ADMIN, ADMIN_PASS)["body"]["access_token"])
 
     def private(self, name, contents):
@@ -130,14 +138,29 @@ class Stack:
             "password": password,
         })
 
+    def jwt_login(self, user):
+        def encode(value):
+            return base64.urlsafe_b64encode(value).rstrip(b"=")
+
+        header = encode(b'{"alg":"HS256","typ":"JWT"}')
+        now = int(time.time())
+        claims = encode(json.dumps({"sub": user, "iat": now, "exp": now + 60}).encode())
+        message = b".".join((header, claims))
+        signature = encode(hmac.digest(JWT_SECRET.encode(), message, "sha256"))
+        return self.http("POST", "/_matrix/client/v3/login", {
+            "type": "org.matrix.login.jwt", "token": b".".join((message, signature)).decode(),
+        })
+
     def options(self, authentication=True):
         options = ["--token-file", str(self.token_file)] if authentication else []
         return ["--container", self.container, *options]
 
-    def cli(self, *args, expected=0, authentication=True, audit=None):
+    def cli(self, *args, expected=0, authentication=True, audit=None, endpoint=None):
         options = self.options(authentication)
         if audit:
             options += ["--audit-log", str(audit)]
+        if endpoint:
+            options += ["--server-url", endpoint]
         result = subprocess.run(
             [sys.executable, "-m", "matrix_manager", "--json", *options, *args],
             capture_output=True, text=True, timeout=60, check=False,
@@ -146,7 +169,7 @@ class Stack:
             raise AssertionError(f"{args[0]} exit {result.returncode} wanted {expected}: {result.stderr}")
         return json.loads(result.stdout) if result.stdout else None
 
-    def terminal(self, mode):
+    def terminal(self, mode, *, columns=80, inputs=None):
         import fcntl
         import pty
         import select
@@ -156,13 +179,15 @@ class Stack:
         pid, master = pty.fork()
         if pid == 0:
             try:
-                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
                 os.chdir(self.directory)
                 os.execvpe("bash", ["bash", str(LAUNCHER), *self.options(), "menu", "--ui", mode],
                            {**os.environ, "TERM": "xterm"})
             finally:
                 os._exit(127)
         marker, response = (b"<Cancel>", b"\r") if mode == "whiptail" else (b"Choice:", b"0\n")
+        if inputs is not None:
+            marker, response = b"Choice:", inputs
         buffer = b""
         submitted = False
         reaped = False
@@ -192,8 +217,31 @@ class Stack:
 @unittest.skipUnless(os.getenv("MATRIX_MANAGER_LIVE") == "1", "requires Docker and explicitly isolated fixtures")
 class LiveAccounts(unittest.TestCase):
     def test_account_lifecycle_on_fresh_synapse(self):
+        self.account_lifecycle(postgres=False)
+
+    def test_account_lifecycle_on_postgres(self):
+        self.account_lifecycle(postgres=True)
+
+    def test_external_login_reactivation_and_explicit_read_endpoint(self):
         stack = Stack(self)
-        stack.start()
+        stack.start(jwt=True)
+        username = "external-member"
+        initial = stack.jwt_login(username)
+        self.assertEqual(initial["status"], 200)
+        self.assertFalse(stack.cli("info", username, endpoint=stack.url)["account"]["deactivated"])
+        stack.cli("deactivate", username, "--yes", endpoint=stack.url, expected=2)
+        stack.cli("deactivate", username, "--yes")
+        self.assertTrue(stack.cli("info", username)["account"]["deactivated"])
+        self.assertNotEqual(stack.jwt_login(username)["status"], 200)
+        stack.cli("reactivate", username, "--external-auth", "--yes")
+        self.assertEqual(stack.jwt_login(username)["status"], 200)
+
+    def account_lifecycle(self, postgres):
+        stack = Stack(self)
+        stack.start(postgres=postgres)
+        doctor = stack.cli("doctor", authentication=False)
+        self.assertEqual(doctor["checks"]["listener"], "reachable")
+        self.assertEqual(doctor["checks"]["database"]["type"], "postgres" if postgres else "sqlite")
         target = stack.cli("target", authentication=False)
         self.assertEqual(target["server_name"], DOMAIN)
         initial = stack.private("first-password", "first ' fixture password")
@@ -231,7 +279,8 @@ class LiveAccounts(unittest.TestCase):
         stack.cli("unlock", username, "--yes")
         stack.cli("suspend", username, "--yes")
         stack.cli("unsuspend", username, "--yes")
-        stack.cli("deactivate", username, "--yes")
+        deactivated = stack.cli("deactivate", username, "--yes")
+        self.assertEqual(deactivated["room_departures"], "complete")
         self.assertTrue(stack.cli("info", username)["account"]["deactivated"])
         self.assertEqual(stack.cli("info", username)["devices"], [])
         stack.cli("reactivate", username, "--password-file", str(initial), "--yes")
@@ -251,6 +300,27 @@ class LiveAccounts(unittest.TestCase):
             self.assertEqual(status, 0)
             self.assertIn(b"<Cancel>", output)
 
+    def test_small_terminal_defaults_to_no_on_mutation(self):
+        stack = Stack(self)
+        stack.start()
+        status, output = stack.terminal("auto", columns=40, inputs=b"x\n5\nnew-member\n\n\n0\n")
+        self.assertEqual(status, 0)
+        self.assertIn(b"Choose a listed action.", output)
+        self.assertIn(b"Cancelled.", output)
+        stack.cli("info", "new-member", expected=4)
+
+    def test_account_mutations_share_one_container_lock(self):
+        stack = Stack(self)
+        stack.start()
+        first = Target.resolve(Docker(), stack.container)
+        second = Target.resolve(Docker(), stack.container)
+        with first.mutation_lock():
+            with self.assertRaisesRegex(ManagerError, "Another account operation"):
+                with second.mutation_lock():
+                    self.fail("Another operation acquired the lock")
+        with second.mutation_lock():
+            pass
+
     def test_sqlite_report_and_online_backup(self):
         stack = Stack(self)
         stack.start()
@@ -261,6 +331,9 @@ class LiveAccounts(unittest.TestCase):
         self.assertTrue(result["verified"])
         with sqlite3.connect(Path(result["backup"])) as restored:
             self.assertEqual(restored.execute("SELECT name FROM users").fetchall(), [(f"@{ADMIN}:{DOMAIN}",)])
+        recovered = Stack(self)
+        recovered.start(restore_from=result["backup"])
+        self.assertTrue(recovered.cli("info", ADMIN)["account"]["admin"])
         self.assertEqual(stack.http("GET", "/_matrix/client/versions")["status"], 200)
 
     def test_postgres_read_role_and_actual_archive_restore(self):
@@ -271,15 +344,20 @@ class LiveAccounts(unittest.TestCase):
         stack.psql("synapse", f"CREATE ROLE matrix_report LOGIN PASSWORD '{REPORT_PASS}'")
         stack.psql("synapse", "GRANT SELECT (name, admin, deactivated, creation_ts, user_type) ON users TO matrix_report")
         query = "SELECT name FROM users WHERE admin = 1"
-        result = stack.cli("report", query, "--db-read-user", "matrix_report", "--db-password-file", str(password), authentication=False)
+        result = stack.cli("report", query, "--db-read-user", "matrix_report", "--db-password-file", str(password),
+                           "--allow-insecure-db", authentication=False)
         self.assertEqual(result["rows"], [[f"@{ADMIN}:{DOMAIN}"]])
         stack.cli("report", query, "--db-read-user", "postgres", authentication=False, expected=2)
         archive = stack.cli(
             "backup", "--directory", str(stack.directory / "archives"), "--pg-container", stack.pg,
-            "--db-password-file", str(pg_password), authentication=False,
+            "--db-password-file", str(pg_password), "--allow-insecure-db", authentication=False,
         )
         self.assertTrue(archive["verified"])
-        stack.psql("postgres", "CREATE DATABASE matrix_restore")
-        docker("exec", "-i", stack.pg, "pg_restore", "--exit-on-error", "--no-owner", "--no-acl",
-               "-U", "postgres", "--dbname=matrix_restore", data=Path(archive["backup"]).read_bytes())
-        self.assertEqual(stack.psql("matrix_restore", "SELECT name FROM users").decode(), f"@{ADMIN}:{DOMAIN}")
+        manifest = json.loads(Path(archive["manifest"]).read_text())
+        self.assertEqual(manifest["archive_integrity"], "checked")
+        self.assertEqual(manifest["restore_test"], "not_run")
+        self.assertEqual(manifest["sha256"], hashlib.sha256(Path(archive["backup"]).read_bytes()).hexdigest())
+        recovered = Stack(self)
+        recovered.start(postgres=True, restore_from=archive["backup"])
+        self.assertEqual(recovered.psql("synapse", "SELECT name FROM users").decode(), f"@{ADMIN}:{DOMAIN}")
+        self.assertTrue(recovered.cli("info", ADMIN)["account"]["admin"])
