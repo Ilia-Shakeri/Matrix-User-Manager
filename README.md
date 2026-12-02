@@ -1,371 +1,97 @@
-# Matrix User Manager 🛠️
+# Matrix User Manager
 
-> Interactive CLI tool for managing Matrix (Synapse) users inside Docker containers.  
-> Built for reliability and real-world DevOps workflows with comprehensive error handling.
+Manage local accounts and back up the database of a Docker-hosted Synapse server. Use the terminal menu or named commands in scripts.
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-2ea44f?style=for-the-badge&logo=github&logoColor=white)](#license)
-[![Postgres](https://img.shields.io/badge/Postgres-336791?style=for-the-badge&logo=postgres&logoColor=white)](#features)
-[![SQLite](https://img.shields.io/badge/SQLite-07405E?style=for-the-badge&logo=sqlite&logoColor=white)](#features)
-[![Status](https://img.shields.io/badge/status-production_ready-2ea44f?style=for-the-badge)](#)
+## Setup
 
----
+Use Python 3.10+ and Docker on Linux or WSL. The selected Synapse container must have its Python runtime and YAML module. The official image includes them. Whiptail is optional and smaller terminals use the text menu.
 
-## Overview
-
-**Matrix User Manager** is a comprehensive Bash-based interactive utility designed for Matrix/Synapse administrators. It eliminates the need to manually run SQL queries or enter containers, providing a safe and user-friendly interface for common user management tasks.
-
-**Key Benefits:**
-- 🔍 **Auto-detection**: Automatically finds your Synapse and PostgreSQL containers
-- 🛡️ **Safe Operations**: Built-in safeguards for SQLite write operations (container stop/start)
-- 🎨 **Dual UI**: Beautiful `whiptail` interface with smart fallback to text UI
-- 📊 **Rich Information**: View user details including devices, room memberships, and creation dates
-- 🔐 **Secure Password Handling**: Multiple bcrypt hashing methods with fallback options
-- 📋 **Comprehensive Logging**: Detailed operation logs for troubleshooting
-
----
-
-## Features
-
-### Core Functionality
-- ✅ **Auto-detect** Synapse & PostgreSQL containers
-- ✅ **Dual Database Support**: PostgreSQL and SQLite Synapse installations
-- ✅ **Interactive UI**: `whiptail` TUI with intelligent text fallback
-- ✅ **Safe SQLite Operations**: Handles container stop/start for write operations
-- ✅ **Comprehensive Error Handling**: Detailed error messages and recovery suggestions
-
-### User Management Operations
-1. **📋 List Users**: View all users with admin status, deactivation state, and creation dates
-2. **🔍 Show User Info**: Detailed user information including:
-   - User profile (admin status, creation date, user type)
-   - Active devices with last seen timestamps
-   - Room memberships (joined/invited rooms)
-3. **👤 Create User**: Interactive user creation with:
-   - Automatic bcrypt password hashing
-   - Admin privilege assignment
-   - Multiple fallback hashing methods
-4. **🔑 Reset Password**: Secure password reset with multiple hashing options
-5. **❌ Deactivate User**: Soft delete (disable account without data loss)
-6. **✅ Reactivate User**: Re-enable previously deactivated accounts
-7. **💾 Database Backup**: 
-   - PostgreSQL: Full `pg_dump` backup
-   - SQLite: Safe database file copy with integrity checks
-8. **⚡ Custom SQL Queries**: Execute custom queries with formatted output
-
-### Advanced Features
-- **🏠 Auto-Configuration**: Reads `homeserver.yaml` to extract domain and database settings
-- **🔐 Multiple Hash Methods**: 
-  - Synapse native `hash_password` tool
-  - bcrypt (container and host)
-  - SHA256 fallback
-  - Manual hash input support
-- **📊 Smart Output**: CSV data formatted as aligned tables
-- **🛠️ Container Management**: Automatic package manager detection and bcrypt installation
-- **📝 Detailed Logging**: All operations logged with timestamps
-
----
-
-## Demo (whiptail)
-![Whiptail menu](assets/whiptail-menu.png)
-![Whiptail menu2](assets/whiptail-menu2.png)
-
----
-
-## Requirements
-
-### System Requirements
-- **Docker**: Running Synapse container(s)
-- **Bash**: Version 4.0+
-- **Basic Unix Tools**: `awk`, `sed`, `grep`, `cat`, `date`
-
-### Optional (Auto-installed)
-- **whiptail**: For enhanced UI (auto-installs if desired)
-- **sqlite3**: Required for SQLite write operations (auto-installs if needed)
-- **python3-bcrypt**: For secure password hashing (auto-installs in container)
-
-### Supported Synapse Deployments
-- ✅ Docker Compose setups
-- ✅ PostgreSQL backend
-- ✅ SQLite backend (with safe write handling)
-- ✅ Custom container names
-- ✅ Multiple container environments
-
----
-
-## Installation & Setup
-
-### Quick Start
 ```bash
-# Clone the repository
-git clone https://github.com/Ilia-shakeri/matrix_user_manager.git
-cd matrix_user_manager
-
-# Make executable
-chmod +x matrix_user_manager.sh
-
-# Run with auto-detection
-./matrix_user_manager.sh
+git clone https://github.com/Ilia-Shakeri/Matrix-User-Manager.git
+cd Matrix-User-Manager
+./matrix_user_manager.sh --container synapse target
+./matrix_user_manager.sh --container synapse menu
 ```
 
-### Manual Container Selection
-If auto-detection fails, the script will prompt you to manually select containers:
+The tool only auto-selects when one running container uses a recognized Synapse image. Use `--container`, `--docker-context` and repeated `--config /absolute/path` flags for other setups. Use `target --database` to see the database selected for reports and backups. For SQLite paths relative to the Synapse process, pass the active absolute path with `--sqlite-path`.
+
+The default connection uses a detected loopback listener inside the Synapse container. Use `--server-url https://server.example` for a host-reachable endpoint with a trusted certificate. A numeric loopback URL such as `http://127.0.0.1:8008` also works when Docker publishes the listener on the host. The administrator identity must belong to the configured Matrix server.
+
+## Accounts
+
 ```bash
-# View available containers first
-docker ps --format "table {{.Names}}\t{{.Image}}\t{{.Status}}"
-
-# Run script and manually specify containers when prompted
-./matrix_user_manager.sh
+./matrix_user_manager.sh --container synapse list --search alice --state all --limit 25
+./matrix_user_manager.sh --container synapse info alice
+./matrix_user_manager.sh --container synapse create alice
+./matrix_user_manager.sh --container synapse reset-password alice
+./matrix_user_manager.sh --container synapse lock alice
 ```
 
----
+- List pages return `next_token` for `list --cursor`. A status filter applies within each server page, so an empty page can still have a next cursor.
+- Account creation uses Synapse shared-secret registration and refuses duplicate names. Configure `registration_shared_secret` or `registration_shared_secret_path` on Synapse. [Synapse registration](https://element-hq.github.io/synapse/latest/admin_api/register_api.html)
+- Lock and unlock restrict login. Suspend and unsuspend limit account activity. Deactivation revokes sessions and removes devices and room membership. Reactivation needs a new password for local login. Use `reactivate --external-auth` when a supported external login provider is configured. [Synapse account operations](https://element-hq.github.io/synapse/latest/admin_api/user_admin_api.html)
+- On a fresh SQLite setup, reactivation waits briefly for Synapse's profile index. Supply `--sqlite-path` if the config uses a relative path. If the check times out, wait for the background update before running reactivation again.
+- The tool detects Matrix Authentication Service and directs account changes to its own admin tools. Account lifecycle tests cover native Synapse authentication.
 
-## Configuration
+In scripts supply `--token-file`, `--password-file` for new passwords, and `--yes` for confirmed changes. Use owner-only files with mode `0600` on Linux. `--json` emits one JSON result for a named command. Keep scripts' parent directories private as well.
 
-### Automatic Configuration
-The script automatically:
-1. **Detects Containers**: Scans for Synapse and PostgreSQL containers
-2. **Finds Config**: Locates `homeserver.yaml` in common paths:
-   - `/data/homeserver.yaml`
-   - `/data/synapse/homeserver.yaml`
-   - `/etc/matrix-synapse/homeserver.yaml`
-   - `/app/homeserver.yaml`
-   - Custom paths via user input
-3. **Extracts Settings**: Parses domain, database type, and connection details
-4. **Validates Access**: Tests database connectivity before proceeding
-
-### Database Support
-
-#### PostgreSQL
-- **Auto-detected** from `homeserver.yaml` psycopg2 configuration
-- **Connection Details**: Extracted automatically (host, port, user, database)
-- **Password Handling**: Secure prompt if not found in config
-- **Backup**: Full `pg_dump` with compression
-
-#### SQLite
-- **Auto-detected** from `homeserver.yaml` sqlite3 configuration
-- **Safe Writes**: Automatic container stop/start for write operations
-- **File Permissions**: Preserves original ownership and permissions
-- **WAL Mode Support**: Handles SQLite Write-Ahead Logging
-- **Backup**: Complete database file copy with integrity verification
-
----
-
-## Usage Examples
-
-### Basic Operations
 ```bash
-# Start the script
-./matrix_user_manager.sh
-
-# Example workflow:
-# 1. Select "List all users" to see current users
-# 2. Select "Create new user" to add a user
-# 3. Enter username: alice
-# 4. Enter password: (secure input)
-# 5. Choose admin privileges: yes/no
-# 6. Confirm creation
+./matrix_user_manager.sh --container synapse --token-file /secure/admin.token \
+  --audit-log /secure/manager.jsonl --json reset-password alice \
+  --password-file /secure/new-password --yes
 ```
 
-### User Information Detail
-When viewing user information, you'll see:
-```
-=== USER INFORMATION ===
-username,admin,deactivated,created,user_type
-@alice:matrix.example.com,NO,NO,2024-01-15 10:30:42,NULL
+The optional audit log records operation, target, time and outcome. Exit codes distinguish failure or transport error (`1`), invalid setup or input (`2`), cancellation (`3`), missing account or endpoint (`4`), duplicate account (`5`), denied access (`6`) and incomplete verification or audit receipt (`7`). Inspect account state before retrying when the server accepted a change but verification failed.
 
-=== USER DEVICES ===
-device_id,display_name,last_seen
-ABCDEFGHIJ,Alice's Phone,2024-01-15 14:22:10
-KLMNOPQRST,Alice's Laptop,2024-01-15 09:15:33
+Older versions could write credentials to `matrix_user_manager.log`. If that version was used, restrict access to its logs and rotate credentials that were written there.
 
-=== ROOM MEMBERSHIPS ===
-room_id,membership
-!roomid1:matrix.example.com,join
-!roomid2:matrix.example.com,join
+## Read-only reports
+
+```bash
+./matrix_user_manager.sh --container synapse report \
+  "SELECT name, admin FROM users WHERE deactivated = 0 ORDER BY name LIMIT 50"
 ```
 
-### Password Security Options
-The script offers multiple password hashing methods:
-1. **Synapse Native** (preferred): Uses Synapse's built-in `hash_password` tool
-2. **bcrypt Container**: Uses bcrypt module inside Synapse container
-3. **bcrypt Host**: Uses bcrypt module on host system
-4. **Manual Hash**: For pre-generated bcrypt hashes
-5. **Fallback Hash**: SHA256 with security warning
+The report command accepts one `SELECT` from `users` with `name`, `admin`, `deactivated`, `creation_ts` and `user_type`. Use comparisons joined by `AND`, `LIKE` on text fields, one `ORDER BY` column and `LIMIT` from 1 to 500. `creation_ts` is the database's Unix timestamp in seconds. The response has ordered columns, rows and a truncation flag.
 
----
+For PostgreSQL, create a dedicated login role in the configured database. In `psql`, give it only the access needed for the report. Supply it with `--db-read-user matrix_report --db-password-file /secure/report.password`. SQLite opens the existing database in read-only mode.
 
-## Advanced Features
-
-### Custom SQL Queries
-Execute any SQL query against your Synapse database:
 ```sql
--- Example queries you can run:
-
--- Find users by domain
-SELECT name FROM users WHERE name LIKE '%@example.com';
-
--- Recent user activity
-SELECT u.name, MAX(d.last_seen) as last_activity 
-FROM users u 
-JOIN devices d ON u.name = d.user_id 
-GROUP BY u.name 
-ORDER BY last_activity DESC;
-
--- Room statistics
-SELECT COUNT(*) as total_rooms FROM rooms;
+CREATE ROLE matrix_report LOGIN;
+\password matrix_report
+GRANT CONNECT ON DATABASE synapse TO matrix_report;
+GRANT USAGE ON SCHEMA public TO matrix_report;
+GRANT SELECT (name, admin, deactivated, creation_ts, user_type)
+ON TABLE public.users TO matrix_report;
 ```
 
-### Database Backups
-- **PostgreSQL**: Creates compressed SQL dump
-- **SQLite**: Creates binary database copy
-- **Timestamped**: Automatic timestamp in filename
-- **Size Reporting**: Shows backup file size
-- **Integrity**: Verifies backup completion
+## Backups and restore checks
 
-### Error Recovery
-The script includes comprehensive error handling:
-- **Container Issues**: Helps identify missing or stopped containers
-- **Permission Problems**: Guides through permission fixes
-- **Database Locks**: Handles SQLite WAL mode and busy databases
-- **Missing Dependencies**: Auto-installs required packages
-- **Network Issues**: Provides connectivity troubleshooting
-
----
-
-## Troubleshooting
-
-### Common Issues
-
-#### "No Synapse container found"
 ```bash
-# Check running containers
-docker ps
-
-# Look for stopped containers
-docker ps -a
-
-# Start your Synapse container
-docker start synapse_container_name
+./matrix_user_manager.sh --container synapse backup --directory /secure/backups
+./matrix_user_manager.sh --container synapse backup --directory /secure/backups \
+  --pg-container postgres-client --db-user synapse_backup --db-password-file /secure/backup.password
 ```
 
-#### "Cannot connect to PostgreSQL database"
-- Verify PostgreSQL container is running
-- Check credentials in `homeserver.yaml`
-- Ensure PostgreSQL is accepting connections
+SQLite uses the online backup API and then checks integrity. PostgreSQL uses a compressed custom-format dump and reads the archive through `pg_restore`. The PostgreSQL client runs on the host or in the explicit client container. It uses the configured database, host, port and TLS settings, and must be able to reach that address. Use `--db-no-password` for an explicitly configured method such as certificate or peer authentication. The backup role needs read access to all database objects included in the dump.
 
-#### "SQLite database locked"
-- Stop Synapse container temporarily
-- Check for WAL mode files (`.db-wal`, `.db-shm`)
-- Restart Synapse container
+Each backup is published under a unique name after verification. The default destination is `~/.local/state/matrix-user-manager/backups`. The database tools require a single configured Synapse database. Include the media store, Synapse settings and signing keys in your separate recovery backup.
 
-#### "bcrypt not available"
-The script will offer to install bcrypt automatically:
+Restore a PostgreSQL archive into an empty database on an isolated test server. After restoring, compare expected records and test Synapse startup with the matching configuration. For SQLite, make a copy of the archive and point an isolated Synapse instance at that copy.
+
 ```bash
-# Container installation (recommended)
-apt-get install python3-bcrypt
-
-# Or host installation
-pip3 install bcrypt
+createdb --template=template0 --locale=C --encoding=UTF8 matrix_restore_sandbox
+pg_restore --exit-on-error --no-owner --no-acl \
+  --dbname=matrix_restore_sandbox /secure/backups/synapse-postgres-example.dump
 ```
 
-### Debug Mode
-Enable detailed logging:
+## Tests
+
+The release test matrix covers Synapse `1.165.0` and `1.166.0`, SQLite and PostgreSQL `16`. Tests use disposable containers and databases. They cover account lifecycle, session invalidation, both terminal menus, restricted reports and backup restoration.
+
 ```bash
-# View the log file
-tail -f matrix_user_manager.log
-
-# Check recent operations
-grep "$(date '+%Y-%m-%d')" matrix_user_manager.log
+python3 -m unittest discover -s tests -v
+MATRIX_MANAGER_LIVE=1 python3 -m unittest discover -s tests -v
 ```
 
----
-
-## Security Considerations
-
-### Password Handling
-- **Secure Input**: Passwords never displayed on screen
-- **bcrypt Hashing**: Industry-standard password hashing
-- **No Storage**: Passwords not stored in logs or temp files
-- **Multiple Methods**: Fallback options for different environments
-
-### Database Access
-- **Read-Only Queries**: Safe for production systems
-- **Write Safeguards**: Confirmation prompts for destructive operations
-- **Backup Before Changes**: Recommended for SQLite operations
-- **Permission Preservation**: Maintains original file ownership
-
-### Container Security
-- **Minimal Privileges**: Only necessary container access
-- **Temporary Files**: Automatic cleanup of temp files
-- **Log Sanitization**: Sensitive data excluded from logs
-
----
-
-## File Structure
-
-```
-matrix_user_manager/
-├── matrix_user_manager.sh     # Main script
-├── README.md                  # This file
-├── LICENSE                    # MIT License
-└── assets/                   # Screenshots and media
-    ├── whiptail-menu.png
-    └── whiptail-menu2.png
-```
-
----
-
-## Contributing
-
-Contributions are welcome! Please:
-
-1. **Fork** the repository
-2. **Create** a feature branch
-3. **Test** thoroughly with both PostgreSQL and SQLite
-4. **Update** documentation if needed
-5. **Submit** a pull request
-
-### Development Guidelines
-- Follow existing bash style
-- Add error handling for new features
-- Update help text and comments
-- Test on multiple container setups
-
----
-
-## License
-
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
----
-
-## Changelog
-
-### Latest Version
-- ✅ Enhanced bcrypt installation and detection
-- ✅ Improved SQLite write operation safety
-- ✅ Better error messages and recovery suggestions
-- ✅ Multiple password hashing fallback methods
-- ✅ Comprehensive logging and debugging
-- ✅ Auto-detection improvements
-- ✅ UI/UX enhancements
-
-### Previous Versions
-- Basic user management operations
-- PostgreSQL and SQLite support
-- Whiptail UI implementation
-- Container auto-detection
-
----
-
-## Support
-
-If you encounter issues:
-
-1. **Check the logs**: `matrix_user_manager.log`
-2. **Review troubleshooting**: See section above
-3. **Open an issue**: Include log excerpts and container setup details
-4. **Community help**: Matrix community rooms
-
----
-
-**Made with ❤️ for the Matrix community**
+Install Whiptail in the test environment to exercise its menu. See [the workflow](.github/workflows/test.yml) for the exact container images.
