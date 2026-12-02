@@ -12,11 +12,19 @@ USER_API = "/_synapse/admin/v2/users"
 CREATABLE = re.compile(r"[a-z0-9._=/+-]+")
 LEGACY_LOCALPART = re.compile(r"[\x21-\x39\x3b-\x7e]+")
 BEARER = re.compile(r"[a-zA-Z0-9._~+/-]+=*")
+UNCERTAIN_TRANSPORT_ERRORS = {"timeout", "connection", "invalid_response", "process_exit"}
 STATES = {
     "deactivate": ("deactivated", True), "reactivate": ("deactivated", False),
     "lock": ("locked", True), "unlock": ("locked", False),
     "suspend": ("suspended", True), "unsuspend": ("suspended", False),
 }
+
+
+def _http_reply(value):
+    if (not isinstance(value, dict) or type(value.get("status")) is not int
+            or not 100 <= value["status"] <= 599 or not isinstance(value.get("body"), dict)):
+        raise ManagerError("Unexpected HTTP response from the worker.", kind="invalid_response")
+    return value
 
 
 class APIError(ManagerError):
@@ -64,8 +72,10 @@ class Accounts:
             "url": self.url, "method": method, "path": path,
             "token": self.token if authenticated else None, "body": body,
         }
+
         def send():
-            return self.target.worker("http", request=request) if self.in_container else host_read(request)
+            response = self.target.worker("http", request=request) if self.in_container else host_read(request)
+            return _http_reply(response)
 
         try:
             response = send()
@@ -74,7 +84,7 @@ class Accounts:
                 time.sleep(delay / 1000)
                 response = send()
         except ManagerError as error:
-            if method != "GET" and error.kind in {"timeout", "connection", "invalid_response"}:
+            if method != "GET" and error.kind in UNCERTAIN_TRANSPORT_ERRORS:
                 error.outcome = "unknown"
             raise
         status, result = response["status"], response["body"]
@@ -205,9 +215,11 @@ class Accounts:
         user_id = self.user_id(entered, create=True)
         localpart = user_id[1:].partition(":")[0]
         try:
-            response = self.target.worker("register", url=self.url, localpart=localpart, password=password, admin=admin)
+            response = _http_reply(self.target.worker(
+                "register", url=self.url, localpart=localpart, password=password, admin=admin,
+            ))
         except ManagerError as error:
-            if error.kind in {"timeout", "connection", "invalid_response"}:
+            if error.kind in UNCERTAIN_TRANSPORT_ERRORS:
                 error.outcome = "unknown"
             raise
         status, result = response["status"], response["body"]

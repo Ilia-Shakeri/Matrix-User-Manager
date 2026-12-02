@@ -111,10 +111,24 @@ class AccountsTests(unittest.TestCase):
         self.accounts.target.worker.assert_called_once()
 
     def test_mutation_transport_failure_has_unknown_outcome(self):
-        self.accounts.target.worker = Mock(side_effect=ManagerError("timeout", kind="timeout"))
-        with self.assertRaises(ManagerError) as error:
-            self.accounts.call("PUT", "/test")
-        self.assertEqual(error.exception.outcome, "unknown")
+        for kind in ("timeout", "process_exit"):
+            self.accounts.target.worker = Mock(side_effect=ManagerError("interrupted", kind=kind))
+            with self.subTest(kind=kind), self.assertRaises(ManagerError) as error:
+                self.accounts.call("PUT", "/test")
+            self.assertEqual(error.exception.outcome, "unknown")
+            self.accounts.target.worker.assert_called_once()
+
+    def test_invalid_worker_result_has_an_outcome_without_a_retry(self):
+        for operation, outcome in (
+            (lambda: self.accounts.create("demo", "test-pass"), "unknown"),
+            (lambda: self.accounts.call("GET", "/test"), "failed"),
+        ):
+            self.accounts.target.worker = Mock(return_value={"status": 200, "body": None})
+            with self.assertRaises(ManagerError) as error:
+                operation()
+            self.assertEqual(error.exception.kind, "invalid_response")
+            self.assertEqual(error.exception.outcome, outcome)
+            self.accounts.target.worker.assert_called_once()
 
     def test_info_returns_only_safe_fields_by_default(self):
         with patch.object(self.accounts, "call", side_effect=[

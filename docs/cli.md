@@ -79,7 +79,7 @@ Keep tokens and passwords in owner-only files with mode `0600` on Linux. For int
 
 The optional audit log records the operation, target, time, and outcome. Account receipts also identify the operator and target user. Passwords, tokens, and raw SQL stay out of these receipts. Restrict access to this file since it contains account identifiers.
 
-For `--json`, operation errors go to stderr with `kind`, `code`, `outcome`, and `message`. When a successful operation loses its final audit receipt, the error also contains the available result, such as the path of a completed backup. On `outcome: unknown` after a write, read back the account before retrying. Short rate limits on reads can be retried once. Account writes are sent once.
+For `--json`, operation errors go to stderr with `kind`, `code`, `outcome`, and `message`. When a successful operation loses its final audit receipt, the error also contains the available result, such as the path of a completed backup. A lost or invalid worker response can leave the outcome of a change unknown. Read back the account before retrying. Short rate limits on reads can be retried once. Account writes are sent once.
 
 ### Exit codes
 

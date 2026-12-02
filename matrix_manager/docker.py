@@ -81,7 +81,8 @@ def process_error(operation, returncode, output):
         return ManagerError(f"{operation} could not reach its target.", kind="connection")
     if any(fragment in details for fragment in (b"no such container", b"no such object")):
         return ManagerError(f"{operation} could not find the selected container.", 4)
-    return ManagerError(f"{operation} failed (exit {returncode}). Check target and configuration.")
+    return ManagerError(f"{operation} failed (exit {returncode}). Check target and configuration.",
+                        kind="process_exit")
 
 
 @lru_cache(maxsize=1)
