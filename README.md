@@ -30,6 +30,7 @@ The default connection uses a detected loopback listener inside the Synapse cont
 - List pages return `next_token` for `list --cursor`. A status filter applies within each server page, so an empty page can still have a next cursor.
 - Account creation uses Synapse shared-secret registration and refuses duplicate names. Configure `registration_shared_secret` or `registration_shared_secret_path` on Synapse. [Synapse registration](https://element-hq.github.io/synapse/latest/admin_api/register_api.html)
 - Lock and unlock restrict login. Suspend and unsuspend limit account activity. Deactivation revokes sessions and removes devices and room membership. Reactivation needs a new password for local login. Use `reactivate --external-auth` when a supported external login provider is configured. [Synapse account operations](https://element-hq.github.io/synapse/latest/admin_api/user_admin_api.html)
+- On a fresh SQLite setup, reactivation waits briefly for Synapse's profile index. Supply `--sqlite-path` if the config uses a relative path. If the check times out, wait for the background update before running reactivation again.
 - The tool detects Matrix Authentication Service and directs account changes to its own admin tools. Account lifecycle tests cover native Synapse authentication.
 
 In scripts supply `--token-file`, `--password-file` for new passwords, and `--yes` for confirmed changes. Use owner-only files with mode `0600` on Linux. `--json` emits one JSON result for a named command. Keep scripts' parent directories private as well.

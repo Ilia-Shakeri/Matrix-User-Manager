@@ -40,7 +40,7 @@ class APIError(ManagerError):
 
 
 class Accounts:
-    def __init__(self, target, token, server_url=None):
+    def __init__(self, target, token, server_url=None, sqlite_path=None):
         if token is not None and not BEARER.fullmatch(token):
             raise ManagerError("Invalid Synapse bearer token format.", 2)
         self.target = target
@@ -52,6 +52,7 @@ class Accounts:
         self.url = validate_url(url)
         self.in_container = server_url is None
         self.actor = None
+        self.sqlite_path = sqlite_path
 
     def call(self, method, path, *, query=None, body=None, authenticated=True):
         if query:
@@ -204,6 +205,9 @@ class Accounts:
         elif action == "deactivate":
             self.call("POST", "/_synapse/admin/v1/deactivate/" + escaped, body={"erase": False})
         elif action == "reactivate":
+            self.target.worker("reactivation_readiness", sqlite_path=self.sqlite_path)
+            if not self._profile(user_id).get("deactivated"):
+                raise ManagerError("The account became active while waiting. Check its current state.", 2)
             body = {"deactivated": False}
             if password:
                 body["password"] = password

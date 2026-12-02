@@ -4,6 +4,7 @@
 
 - Account changes use the Synapse administrative endpoints.
 - Password reset revokes existing sessions and protected operations verify the resulting account state.
+- SQLite reactivation waits for the Synapse profile index before changing a password.
 - Target selection uses the running Docker container and parsed Synapse configuration.
 - Reports use restricted read-only queries and backups are verified before publication.
 - Optional private audit receipts omit secrets and raw query text.

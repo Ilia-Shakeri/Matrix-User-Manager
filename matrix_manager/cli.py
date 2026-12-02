@@ -207,7 +207,7 @@ def main(argv=None):
             show(database_command(target, audit, command, args), machine=args.json)
             return 0
         token = secret("Synapse administrator token", args.token_file)
-        client = Accounts(target, token, args.server_url)
+        client = Accounts(target, token, args.server_url, args.sqlite_path)
         client.verify_admin()
         if command == "menu":
             print(f"Target: {target.label} via {client.url}")

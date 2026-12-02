@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 from matrix_manager.backups import backup, pgpass, verify_postgres, verify_sqlite
 from matrix_manager.reports import compile_report, run_report
-from matrix_manager.runtime import ManagerError, database_settings, sqlite_report
+from matrix_manager.runtime import ManagerError, database_settings, sqlite_report, wait_for_sqlite_profile_index
 
 
 class ReportTests(unittest.TestCase):
@@ -94,3 +94,20 @@ class BackupTests(unittest.TestCase):
             path.write_bytes(b"PGDMPfixture")
             target = SimpleNamespace(docker=SimpleNamespace(run=verify))
             verify_postgres(target, path, 5, "pg-client")
+
+
+class ReactivationReadinessTests(unittest.TestCase):
+    def test_requires_full_unique_index_before_reactivation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "database.sqlite3"
+            config = {"database": {"name": "sqlite3", "args": {"database": str(path)}}}
+            connection = sqlite3.connect(path)
+            try:
+                connection.execute("CREATE TABLE profiles(user_id TEXT, full_user_id TEXT)")
+                connection.execute("CREATE INDEX profile_lookup ON profiles(full_user_id)")
+                with self.assertRaises(ManagerError):
+                    wait_for_sqlite_profile_index(config, timeout=0)
+                connection.execute("CREATE UNIQUE INDEX profile_unique ON profiles(full_user_id)")
+                wait_for_sqlite_profile_index(config, timeout=0)
+            finally:
+                connection.close()

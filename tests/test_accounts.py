@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from matrix_manager.accounts import Accounts, APIError
 from matrix_manager.docker import config_paths
@@ -15,7 +15,7 @@ def target(**metadata):
     return SimpleNamespace(
         metadata={"server_name": "example.test", "listener_url": "http://127.0.0.1:8008",
                   "mas": False, "local_passwords": True, **metadata},
-        worker=lambda action: "shared-test-value",
+        worker=lambda action, **kwargs: "shared-test-value",
     )
 
 
@@ -76,6 +76,16 @@ class AccountsTests(unittest.TestCase):
         with patch.object(self.accounts, "call") as call, self.assertRaises(ManagerError):
             self.accounts.change("reactivate", "demo", external_auth=True)
         call.assert_not_called()
+
+    def test_reactivation_waits_for_database_before_mutating(self):
+        self.accounts.target.worker = Mock(side_effect=ManagerError("Profile index pending.", 2))
+        with patch.object(self.accounts, "call", return_value={
+            "name": "@demo:example.test", "deactivated": True,
+        }) as call, self.assertRaises(ManagerError):
+            self.accounts.change("reactivate", "demo", password="test-pass")
+        self.accounts.target.worker.assert_called_once_with("reactivation_readiness", sqlite_path=None)
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(call.call_args.args[0], "GET")
 
 
 class SetupTests(unittest.TestCase):

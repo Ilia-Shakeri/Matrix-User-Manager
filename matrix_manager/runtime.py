@@ -199,6 +199,37 @@ def validate_sqlite(connection):
     connection.execute("SELECT name FROM users LIMIT 0")
 
 
+def wait_for_sqlite_profile_index(config, sqlite_path=None, timeout=30):
+    database = config.get("database") or {}
+    if database.get("name") != "sqlite3":
+        return
+    filename = sqlite_path or (database.get("args") or {}).get("database")
+    if not filename or not Path(filename).is_absolute():
+        return
+    try:
+        connection = sqlite_readonly(filename)
+    except sqlite3.Error:
+        return
+    try:
+        profile_columns = connection.execute("SELECT name FROM pragma_table_info('profiles')").fetchall()
+        if ("full_user_id",) not in profile_columns:
+            return
+        deadline = time.monotonic() + timeout
+        while True:
+            index = connection.execute(
+                "SELECT 1 FROM pragma_index_list('profiles') AS idx "
+                "JOIN pragma_index_info(idx.name) AS col WHERE idx.[unique] = 1 AND idx.partial = 0 "
+                "GROUP BY idx.name HAVING COUNT(*) = 1 AND MAX(col.name) = 'full_user_id' LIMIT 1"
+            ).fetchone()
+            if index:
+                return
+            if time.monotonic() >= deadline:
+                raise ManagerError("Wait for Synapse to finish its SQLite profile index before reactivating the account.", 2)
+            time.sleep(0.5)
+    finally:
+        connection.close()
+
+
 def sqlite_backup(path, timeout):
     deadline = time.monotonic() + timeout
 
@@ -273,6 +304,8 @@ def dispatch(request):
         return config_summary(config)
     if action == "registration_secret":
         return registration_secret(config)
+    if action == "reactivation_readiness":
+        return wait_for_sqlite_profile_index(config, request.get("sqlite_path"))
     settings = database_settings(config, request.get("sqlite_path"))
     if action == "database":
         return settings
