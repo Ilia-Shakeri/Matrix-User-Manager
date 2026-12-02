@@ -12,6 +12,12 @@ USER_API = "/_synapse/admin/v2/users"
 REGISTER_API = "/_synapse/admin/v1/register"
 CREATABLE = re.compile(r"[a-z0-9._=/+-]+")
 LEGACY_LOCALPART = re.compile(r"[\x21-\x39\x3b-\x7e]+")
+BEARER = re.compile(r"[a-zA-Z0-9._~+/-]+=*")
+STATES = {
+    "deactivate": ("deactivated", True), "reactivate": ("deactivated", False),
+    "lock": ("locked", True), "unlock": ("locked", False),
+    "suspend": ("suspended", True), "unsuspend": ("suspended", False),
+}
 
 
 class APIError(ManagerError):
@@ -23,11 +29,11 @@ class APIError(ManagerError):
         elif status == 404:
             super().__init__("Account or Synapse endpoint not found.", 4)
         elif status in {401, 403}:
-            super().__init__("Synapse denied access; check the administrator token and server policy.", 6)
+            super().__init__("Synapse denied access. Check the administrator token and server policy.", 6)
         elif status == 429:
-            super().__init__("Synapse rate limited the request; retry later.")
+            super().__init__("Synapse rate limited the request. Retry later.")
         elif 400 <= status < 500:
-            super().__init__(f"Synapse rejected the request (HTTP {status}); check the input and server policy.", 2)
+            super().__init__(f"Synapse rejected the request (HTTP {status}). Check the input and server policy.", 2)
         else:
             note = " Check account state before retrying." if method != "GET" else ""
             super().__init__(f"Synapse request failed (HTTP {status})." + note)
@@ -35,12 +41,14 @@ class APIError(ManagerError):
 
 class Accounts:
     def __init__(self, target, token, server_url=None):
+        if token is not None and not BEARER.fullmatch(token):
+            raise ManagerError("Invalid Synapse bearer token format.", 2)
         self.target = target
         self.token = token
         self.domain = target.metadata["server_name"]
         url = server_url or target.metadata["listener_url"]
         if not url:
-            raise ManagerError("No loopback client listener found; supply --server-url.", 2)
+            raise ManagerError("Supply --server-url when no loopback client listener is configured.", 2)
         self.url = validate_url(url)
         self.in_container = server_url is None
         self.actor = None
@@ -94,19 +102,34 @@ class Accounts:
             raise ManagerError("Synapse returned an unexpected account identity.")
         return result
 
+    def _verify_state(self, user_id, field, expected):
+        try:
+            profile = self._profile(user_id)
+        except ManagerError:
+            raise ManagerError("Synapse accepted the change. Final state could not be verified.", 7) from None
+        if profile.get(field) != expected:
+            raise ManagerError("Synapse accepted the change. The account does not show the expected state.", 7)
+
     def info(self, entered):
         user_id = self.user_id(entered)
         profile = self._profile(user_id)
-        devices = self.call("GET", "/_synapse/admin/v2/users/" + quote(user_id, safe="") + "/devices")
+        escaped = quote(user_id, safe="")
+        devices = self.call("GET", "/_synapse/admin/v2/users/" + escaped + "/devices").get("devices")
+        if not isinstance(devices, list):
+            raise ManagerError("Synapse returned invalid device data.")
         try:
-            membership = self.call("GET", "/_synapse/admin/v1/users/" + quote(user_id, safe="") + "/memberships")
-            rooms = membership["memberships"]
+            membership = self.call("GET", "/_synapse/admin/v1/users/" + escaped + "/memberships")
+            rooms = membership.get("memberships")
         except APIError as error:
             if error.status != 404:
                 raise
-            joined = self.call("GET", "/_synapse/admin/v1/users/" + quote(user_id, safe="") + "/joined_rooms")
-            rooms = {room_id: "join" for room_id in joined["joined_rooms"]}
-        return {"account": profile, "devices": devices["devices"], "memberships": rooms}
+            joined = self.call("GET", "/_synapse/admin/v1/users/" + escaped + "/joined_rooms").get("joined_rooms")
+            if not isinstance(joined, list) or not all(isinstance(room, str) for room in joined):
+                raise ManagerError("Synapse returned invalid joined room data.") from None
+            rooms = dict.fromkeys(joined, "join")
+        if not isinstance(rooms, dict):
+            raise ManagerError("Synapse returned invalid membership data.")
+        return {"account": profile, "devices": devices, "memberships": rooms}
 
     def list_page(self, *, size=25, cursor=None, search=None, state="all"):
         if not 1 <= size <= 100:
@@ -126,9 +149,12 @@ class Accounts:
         rows = page.get("users")
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
             raise ManagerError("Synapse returned an invalid list of users.")
+        next_token = page.get("next_token")
+        if next_token is not None and not re.fullmatch(r"[0-9]{1,18}", str(next_token)):
+            raise ManagerError("Synapse returned an invalid pagination cursor.")
         if state in {"deactivated", "locked"}:
             rows = [row for row in rows if row.get(state)]
-        return {"users": rows, "next_token": page.get("next_token"), "server_total": page.get("total")}
+        return {"users": rows, "next_token": next_token, "server_total": page.get("total")}
 
     def require_local_passwords(self):
         if self.target.metadata["mas"]:
@@ -150,7 +176,9 @@ class Accounts:
             "nonce": nonce, "username": localpart, "password": password, "admin": admin, "mac": digest,
         })
         if result.get("user_id") != user_id:
-            raise ManagerError("Registration returned an unexpected identity; check the target account.")
+            raise ManagerError("Registration returned an unexpected identity. Check the target account.", 7)
+        if self.actor:
+            self._verify_state(user_id, "admin", admin)
         return {"action": "create", "user_id": user_id, "admin": admin}
 
     def change(self, action, entered, *, password=None, external_auth=False):
@@ -159,11 +187,15 @@ class Accounts:
             raise ManagerError("Use another administrator for that operation on your own account.", 2)
         if self.target.metadata["mas"]:
             raise ManagerError("Use the Matrix Authentication Service admin tools for account changes.", 2)
+        if external_auth and (action != "reactivate" or not self.target.metadata.get("external_login")):
+            raise ManagerError("External reactivation requires a configured external login provider.", 2)
         if action in {"reset-password", "reactivate"} and not external_auth:
             self.require_local_passwords()
             if not password:
                 raise ManagerError("This account needs a new password.", 2)
-        self._profile(user_id)
+        profile = self._profile(user_id)
+        if action == "reactivate" and not profile.get("deactivated"):
+            raise ManagerError("The account is already active. Use reset-password to change its password.", 2)
         escaped = quote(user_id, safe="")
         if action == "reset-password":
             self.call("POST", "/_synapse/admin/v1/reset_password/" + escaped, body={
@@ -182,4 +214,6 @@ class Accounts:
             self.call("PUT", "/_synapse/admin/v1/suspend/" + escaped, body={"suspend": action == "suspend"})
         else:
             raise ManagerError("Unknown account operation.", 2)
+        if action in STATES:
+            self._verify_state(user_id, *STATES[action])
         return {"action": action, "user_id": user_id}

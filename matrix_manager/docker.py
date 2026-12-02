@@ -26,9 +26,10 @@ class Docker:
         except FileNotFoundError:
             raise ManagerError("Docker CLI is required.", 2) from None
         except subprocess.TimeoutExpired:
-            raise ManagerError("Docker operation timed out; check server state before retrying.") from None
+            raise ManagerError("Docker operation timed out. Check server state before retrying.") from None
         if completed.returncode:
-            raise ManagerError(f"Docker {args[0]} failed (exit {completed.returncode}); check context and permissions.")
+            operation = next((name for name in ("pg_dump", "pg_restore") if name in args), args[0])
+            raise ManagerError(f"Docker {operation} failed (exit {completed.returncode}). Check the target and access.")
         return completed.stdout
 
     def inspect(self, name):

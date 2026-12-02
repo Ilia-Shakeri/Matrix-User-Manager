@@ -89,7 +89,7 @@ def host_command(command, *, timeout, env=None, stdin=None, stdout=subprocess.DE
     except subprocess.TimeoutExpired:
         raise ManagerError(f"{command[0]} timed out.") from None
     if result.returncode:
-        raise ManagerError(f"{command[0]} failed (exit {result.returncode}); check PostgreSQL settings and access.")
+        raise ManagerError(f"{command[0]} failed (exit {result.returncode}). Check PostgreSQL settings and access.")
 
 
 def dump_postgres(target, settings, output, timeout, *, client_container=None, user=None, password=None):
@@ -151,7 +151,7 @@ def backup(target, settings, directory=BACKUP_DIRECTORY, *, timeout=300, sqlite_
                 target.docker.stream_worker(target.container_id, request, stream, timeout + 5)
             else:
                 if target.worker("database") != settings:
-                    raise ManagerError("The database target changed; resolve the target again.", 2)
+                    raise ManagerError("The database target changed. Resolve the target again.", 2)
                 dump_postgres(target, settings, stream, timeout, client_container=client, user=user, password=password)
             stream.flush()
             os.fsync(stream.fileno())

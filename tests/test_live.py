@@ -1,8 +1,11 @@
 """Disposable integration tests run only when MATRIX_MANAGER_LIVE=1."""
 
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
+import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -10,13 +13,16 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
+from urllib.parse import quote
 import uuid
 
 from matrix_manager.accounts import Accounts
-from matrix_manager.runtime import synapse_request
+from matrix_manager.runtime import ManagerError, synapse_request
 
 
 SYNAPSE_IMAGE = os.getenv("MATRIX_MANAGER_SYNAPSE_IMAGE", "matrixdotorg/synapse:v1.166.0")
+POSTGRES_IMAGE = os.getenv("MATRIX_MANAGER_POSTGRES_IMAGE", "postgres:16")
+LAUNCHER = Path(__file__).resolve().parents[1] / "matrix_user_manager.sh"
 DOMAIN = "matrix.test"
 ADMIN = "test-admin"
 ADMIN_PASS = "synthetic-admin-fixture"
@@ -40,7 +46,9 @@ class Stack:
         self.container = self.name + "-synapse"
         self.pg = self.name + "-postgres"
         self.network = self.name + "-network"
-        self.directory = Path(case.enterContext(tempfile.TemporaryDirectory()))
+        directory = tempfile.TemporaryDirectory()
+        case.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
         case.addCleanup(self.cleanup)
 
     def cleanup(self):
@@ -50,7 +58,7 @@ class Stack:
     def start_postgres(self):
         docker("network", "create", self.network)
         docker("run", "-d", "--name", self.pg, "--network", self.network,
-               "--env", f"POSTGRES_PASSWORD={PG_PASS}", "postgres:16")
+               "--env", f"POSTGRES_PASSWORD={PG_PASS}", POSTGRES_IMAGE)
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             if b"accepting connections" in docker("exec", self.pg, "pg_isready", "-h", "127.0.0.1", check=False):
@@ -93,8 +101,9 @@ class Stack:
             try:
                 if self.http("GET", "/_matrix/client/versions")["status"] == 200:
                     break
-            except Exception:
-                time.sleep(0.5)
+            except ManagerError:
+                pass
+            time.sleep(0.5)
         else:
             logs = docker("logs", self.container, check=False)
             raise RuntimeError(f"Synapse did not start: {logs.decode(errors='replace')[-3500:]}")
@@ -121,15 +130,63 @@ class Stack:
             "password": password,
         })
 
-    def cli(self, *args, expected=0, authentication=True):
+    def options(self, authentication=True):
         options = ["--token-file", str(self.token_file)] if authentication else []
+        return ["--container", self.container, *options]
+
+    def cli(self, *args, expected=0, authentication=True, audit=None):
+        options = self.options(authentication)
+        if audit:
+            options += ["--audit-log", str(audit)]
         result = subprocess.run(
-            [sys.executable, "-m", "matrix_manager", "--container", self.container, "--json", *options, *args],
+            [sys.executable, "-m", "matrix_manager", "--json", *options, *args],
             capture_output=True, text=True, timeout=60, check=False,
         )
         if result.returncode != expected:
             raise AssertionError(f"{args[0]} exit {result.returncode} wanted {expected}: {result.stderr}")
         return json.loads(result.stdout) if result.stdout else None
+
+    def terminal(self, mode):
+        import fcntl
+        import pty
+        import select
+        import struct
+        import termios
+
+        pid, master = pty.fork()
+        if pid == 0:
+            try:
+                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+                os.chdir(self.directory)
+                os.execvpe("bash", ["bash", str(LAUNCHER), *self.options(), "menu", "--ui", mode],
+                           {**os.environ, "TERM": "xterm"})
+            finally:
+                os._exit(127)
+        marker, response = (b"<Cancel>", b"\r") if mode == "whiptail" else (b"Choice:", b"0\n")
+        buffer = b""
+        submitted = False
+        reaped = False
+        deadline = time.monotonic() + 30
+        try:
+            while time.monotonic() < deadline:
+                ready, _, _ = select.select([master], [], [], 0.2)
+                if ready:
+                    with suppress(OSError):
+                        buffer += os.read(master, 8192)
+                if marker in buffer and not submitted:
+                    os.write(master, response)
+                    submitted = True
+                done, status = os.waitpid(pid, os.WNOHANG)
+                if done:
+                    reaped = True
+                    return os.waitstatus_to_exitcode(status), buffer
+            raise AssertionError(f"{mode} menu did not close: {buffer[-1500:]!r}")
+        finally:
+            if not reaped:
+                with suppress(ProcessLookupError):
+                    os.killpg(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+            os.close(master)
 
 
 @unittest.skipUnless(os.getenv("MATRIX_MANAGER_LIVE") == "1", "requires Docker and explicitly isolated fixtures")
@@ -143,14 +200,25 @@ class LiveAccounts(unittest.TestCase):
         reset = stack.private("second-password", "second fixture password")
         username = "member"
         member = f"@{username}:{DOMAIN}"
-        self.assertEqual(stack.cli("create", username, "--password-file", str(initial), "--yes")["user_id"], member)
-        stack.cli("create", username, "--password-file", str(reset), "--admin", "--yes", expected=5)
+        audit = stack.directory / "operations.jsonl"
+        self.assertEqual(stack.cli("create", username, "--password-file", str(initial), "--yes", audit=audit)["user_id"], member)
+        stack.cli("create", username, "--password-file", str(reset), "--admin", "--yes", expected=5, audit=audit)
+        rows = [json.loads(line) for line in audit.read_text().splitlines()]
+        self.assertEqual([row["status"] for row in rows], ["started", "succeeded", "started", "failed"])
+        self.assertNotIn(initial.read_text(), audit.read_text())
         first = stack.login(username, initial.read_text())
         self.assertEqual(first["status"], 200)
         old_token = first["body"]["access_token"]
+        room = stack.http("POST", "/_matrix/client/v3/createRoom", {"name": "Fixture room"}, token=old_token)
+        self.assertEqual(room["status"], 200)
+        room_id = room["body"]["room_id"]
         details = stack.cli("info", username)
         self.assertFalse(details["account"]["admin"])
         self.assertTrue(details["devices"])
+        self.assertEqual(details["memberships"][room_id], "join")
+        left = stack.http("POST", "/_matrix/client/v3/rooms/" + quote(room_id, safe="") + "/leave", {}, token=old_token)
+        self.assertEqual(left["status"], 200)
+        self.assertNotEqual(stack.cli("info", username)["memberships"].get(room_id), "join")
         page = stack.cli("list", "--limit", "1")
         self.assertIsNotNone(page["next_token"])
         self.assertNotEqual(page["users"], stack.cli("list", "--limit", "1", "--cursor", str(page["next_token"]))["users"])
@@ -167,8 +235,21 @@ class LiveAccounts(unittest.TestCase):
         self.assertTrue(stack.cli("info", username)["account"]["deactivated"])
         self.assertEqual(stack.cli("info", username)["devices"], [])
         stack.cli("reactivate", username, "--password-file", str(initial), "--yes")
+        stack.cli("reactivate", username, "--password-file", str(reset), "--yes", expected=2)
         self.assertEqual(stack.login(username, initial.read_text())["status"], 200)
         stack.cli("info", "missing", expected=4)
+
+    def test_real_terminal_launchers(self):
+        stack = Stack(self)
+        stack.start()
+        (stack.directory / "matrix_manager.py").write_text("raise SystemExit(90)\n", encoding="utf-8")
+        status, output = stack.terminal("text")
+        self.assertEqual(status, 0)
+        self.assertIn(b"Choice:", output)
+        if shutil.which("whiptail"):
+            status, output = stack.terminal("whiptail")
+            self.assertEqual(status, 0)
+            self.assertIn(b"<Cancel>", output)
 
     def test_sqlite_report_and_online_backup(self):
         stack = Stack(self)

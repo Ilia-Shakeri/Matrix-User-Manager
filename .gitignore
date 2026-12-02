@@ -3,11 +3,19 @@
 *.sql
 *.db
 *.bak
+*.dump
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db-wal
+*.db-shm
+*.jsonl
+.matrix-backup-*.partial
 
 # temporary & editor
 /tmp/
 *.swp
-*~ 
+*~
 .DS_Store
 
 # node / python artifacts (if any)

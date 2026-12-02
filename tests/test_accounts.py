@@ -65,6 +65,18 @@ class AccountsTests(unittest.TestCase):
                 client.create("demo", "test-pass")
             call.assert_not_called()
 
+    def test_failed_readback_has_distinct_uncertain_exit(self):
+        with patch.object(self.accounts, "call", side_effect=[
+            {"name": "@demo:example.test"}, {}, {"name": "@demo:example.test", "locked": False},
+        ]), self.assertRaises(ManagerError) as error:
+            self.accounts.change("lock", "demo")
+        self.assertEqual(error.exception.exit_code, 7)
+
+    def test_external_reactivation_requires_a_provider(self):
+        with patch.object(self.accounts, "call") as call, self.assertRaises(ManagerError):
+            self.accounts.change("reactivate", "demo", external_auth=True)
+        call.assert_not_called()
+
 
 class SetupTests(unittest.TestCase):
     def test_config_uses_explicit_or_running_paths(self):
@@ -83,6 +95,8 @@ class SetupTests(unittest.TestCase):
         })
         self.assertEqual(summary["listener_url"], "http://[::1]:9010")
         self.assertNotIn("fixture", repr(summary))
+        external = config_summary({"server_name": "example.test", "oidc_providers": [{"idp_id": "test"}]})
+        self.assertTrue(external["external_login"])
         with self.assertRaises(ManagerError):
             config_summary({})
 

@@ -45,7 +45,7 @@ def secret(prompt, path=None, *, repeat=False):
                 if repeat and value != getpass.getpass("Repeat password: "):
                     raise ManagerError("Passwords differ.", 2)
         except getpass.GetPassWarning:
-            raise ManagerError("Hidden input is unavailable; use a private secret file.", 2) from None
+            raise ManagerError("Hidden input is unavailable. Use a private secret file.", 2) from None
     if not value or re.search(r"[\x00-\x1f\x7f]", value):
         raise ManagerError("A nonempty secret without control characters is required.", 2)
     return value
@@ -61,12 +61,17 @@ def confirm(message, yes=False):
 
 
 def show(value, *, machine=False):
-    print(json.dumps(value, ensure_ascii=not machine, indent=None if machine else 2))
+    data = json.dumps(value, ensure_ascii=machine, indent=None if machine else 2)
+    safe = re.sub(r"[\x7f-\x9f\u202a-\u202e\u2066-\u2069]", lambda m: f"\\u{ord(m[0]):04x}", data)
+    print(safe)
 
 
 def select(title, options, mode):
     executable = shutil.which("whiptail")
-    columns, rows = shutil.get_terminal_size((80, 24))
+    try:
+        columns, rows = os.get_terminal_size(sys.stdout.fileno())
+    except (OSError, ValueError):
+        columns, rows = 0, 0
     if (mode != "text" and executable and os.name == "posix" and columns >= 45 and rows >= 12
             and os.environ.get("TERM") not in ("dumb", None)):
         height = min(24, rows - 2)

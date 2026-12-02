@@ -129,10 +129,14 @@ def config_summary(config):
     experimental = config.get("experimental_features") or {}
     mas = (config.get("matrix_authentication_service") or {}).get("enabled", False)
     legacy_mas = (experimental.get("msc3861") or {}).get("enabled", False)
+    external = bool(config.get("oidc_providers") or config.get("password_providers") or any(
+        (config.get(key) or {}).get("enabled") for key in ("oidc_config", "saml2_config", "cas_config", "jwt_config")
+    ))
     return {
         "server_name": server_name,
         "listener_url": listener_url(config),
         "mas": bool(mas or legacy_mas),
+        "external_login": external,
         "local_passwords": auth.get("enabled", True) is not False and auth.get("localdb_enabled", True),
     }
 
@@ -164,13 +168,23 @@ def database_settings(config, sqlite_path=None):
     if engine == "psycopg2":
         if sqlite_path:
             raise ManagerError("--sqlite-path can only be used with SQLite.", 2)
-        name = settings.get("dbname") or settings.get("database")
+        if settings.get("service") or os.environ.get("PGSERVICE"):
+            raise ManagerError("Specify the PostgreSQL target directly for reports and backups.", 2)
+        name = settings.get("dbname") or settings.get("database") or os.environ.get("PGDATABASE")
         if not isinstance(name, str) or not name or "=" in name or "://" in name:
             raise ManagerError("Use a plain database name in the Synapse PostgreSQL config.", 2)
+        try:
+            port = int(settings.get("port") or os.environ.get("PGPORT") or 5432)
+        except (ValueError, TypeError):
+            raise ManagerError("PostgreSQL port must be a number.", 2) from None
+        if not 1 <= port <= 65535:
+            raise ManagerError("PostgreSQL port must be between 1 and 65535.", 2)
+        connection_options = {
+            key: settings.get(key) or os.environ.get("PG" + key.upper())
+            for key in ("host", "user", "sslmode", "sslrootcert", "sslcert", "sslkey")
+        }
         return {
-            "type": "postgres", "dbname": name, "host": settings.get("host"),
-            "port": settings.get("port") or 5432, "user": settings.get("user"),
-            **{key: settings[key] for key in ("sslmode", "sslrootcert", "sslcert", "sslkey") if key in settings},
+            "type": "postgres", "dbname": name, "port": port, **connection_options,
         }
     raise ManagerError("Synapse must have an explicit SQLite or PostgreSQL database.", 2)
 
@@ -245,7 +259,7 @@ def postgres_report(settings, report, user, password):
         finally:
             connection.close()
     except psycopg2.Error:
-        raise ManagerError("PostgreSQL report failed; check the read role, database and timeout.") from None
+        raise ManagerError("PostgreSQL report failed. Check the read role, database and timeout.") from None
 
 
 def dispatch(request):
@@ -254,7 +268,7 @@ def dispatch(request):
         return synapse_request(**request["request"])
     config = load_config(request["config"])
     if request.get("expected_server") is not None and config.get("server_name") != request["expected_server"]:
-        raise ManagerError("The selected Synapse server changed; resolve the target again.", 2)
+        raise ManagerError("The selected Synapse server changed. Resolve the target again.", 2)
     if action == "summary":
         return config_summary(config)
     if action == "registration_secret":
@@ -264,7 +278,7 @@ def dispatch(request):
         return settings
     if action == "report":
         if settings != request["database"]:
-            raise ManagerError("The database target changed; resolve the target again.", 2)
+            raise ManagerError("The database target changed. Resolve the target again.", 2)
         report = request["report"]
         if settings["type"] == "sqlite":
             rows = sqlite_report(settings["path"], report)
@@ -294,4 +308,4 @@ if __name__ == "__main__":
     except (ImportError, OSError, TypeError, ValueError, KeyError, AttributeError, sqlite3.Error):
         if binary:
             sys.exit(1)
-        json.dump({"error": "Container operation failed; check setup and dependencies."}, sys.stdout)
+        json.dump({"error": "Container operation failed. Check setup and dependencies."}, sys.stdout)

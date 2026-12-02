@@ -5,6 +5,7 @@ import sys
 
 from . import __version__
 from .accounts import Accounts
+from .audit import AuditLog
 from .backups import BACKUP_DIRECTORY, backup
 from .docker import Docker, Target
 from .reports import run_report
@@ -33,6 +34,7 @@ def parser():
     root.add_argument("--sqlite-path", help="Override the absolute path of the active SQLite database")
     root.add_argument("--server-url", help="HTTPS or numeric loopback URL accessible from this host")
     root.add_argument("--token-file", help="Private file holding a Synapse administrator token")
+    root.add_argument("--audit-log", help="Append operation outcomes to a private JSON lines file")
     root.add_argument("--json", action="store_true", help="Print command results as JSON")
     commands = root.add_subparsers(dest="command")
     menu = commands.add_parser("menu", help="Open the interactive menu (default)")
@@ -51,8 +53,8 @@ def parser():
     archive = commands.add_parser("backup", help="Write and verify a compressed PostgreSQL or SQLite backup")
     archive.add_argument("--directory", default=BACKUP_DIRECTORY)
     archive.add_argument("--timeout", type=int, default=300, help="Seconds per backup or verification step")
-    archive.add_argument("--pg-container", help="Container with pg_dump and pg_restore; defaults to host tools")
-    archive.add_argument("--db-user", help="PostgreSQL backup role; defaults to the Synapse database user")
+    archive.add_argument("--pg-container", help="Container with pg_dump and pg_restore instead of host tools")
+    archive.add_argument("--db-user", help="Override the configured Synapse PostgreSQL backup role")
     for operation in (report, archive):
         auth = operation.add_mutually_exclusive_group()
         auth.add_argument("--db-password-file", help="Private PostgreSQL password file")
@@ -70,7 +72,7 @@ def parser():
     return root
 
 
-def apply_change(client, action, user, *, yes=False, admin=False, password_file=None, external_auth=False):
+def apply_change(client, audit, action, user, *, yes=False, admin=False, password_file=None, external_auth=False):
     user_id = client.user_id(user, create=action == "create")
     if external_auth and password_file:
         raise ManagerError("Choose either an external login or a password file.", 2)
@@ -81,13 +83,15 @@ def apply_change(client, action, user, *, yes=False, admin=False, password_file=
     password = None
     if action in ("create", "reset-password", "reactivate") and not external_auth:
         password = secret("New password", password_file, repeat=True)
-    if action == "create":
-        return client.create(user_id, password, admin)
-    return client.change(action, user_id, password=password, external_auth=external_auth)
+    with audit.track(action, client.target.label, actor=client.actor, user=user_id):
+        if action == "create":
+            return client.create(user_id, password, admin)
+        return client.change(action, user_id, password=password, external_auth=external_auth)
 
 
-def database_command(target, command, args):
-    db = target.worker("database", sqlite_path=args.sqlite_path)
+def database_command(target, audit, command, args, *, db=None, actor=None):
+    if db is None:
+        db = target.worker("database", sqlite_path=args.sqlite_path)
     if db["type"] == "sqlite" and (args.db_password_file or args.db_no_password
             or getattr(args, "db_user", None) or getattr(args, "db_read_user", None)
             or getattr(args, "pg_container", None)):
@@ -101,14 +105,16 @@ def database_command(target, command, args):
         if db["type"] == "postgres" and (not args.db_read_user or args.db_read_user == db["user"]):
             raise ManagerError("Reports require a dedicated PostgreSQL role (--db-read-user).", 2)
         password = database_password(db, args)
-        return run_report(
-            target, query, db, sqlite_path=args.sqlite_path, user=args.db_read_user, password=password,
-        )
+        with audit.track(command, target.label, actor=actor):
+            return run_report(
+                target, query, db, sqlite_path=args.sqlite_path, user=args.db_read_user, password=password,
+            )
     password = database_password(db, args)
-    return backup(
-        target, db, args.directory, timeout=args.timeout, sqlite_path=args.sqlite_path,
-        pg_container=args.pg_container, user=args.db_user, password=password,
-    )
+    with audit.track(command, target.label, actor=actor):
+        return backup(
+            target, db, args.directory, timeout=args.timeout, sqlite_path=args.sqlite_path,
+            pg_container=args.pg_container, user=args.db_user, password=password,
+        )
 
 
 def database_password(db, args):
@@ -117,7 +123,8 @@ def database_password(db, args):
     return None
 
 
-def interactive_database(target, command, sqlite_path):
+def interactive_database(client, audit, command, sqlite_path):
+    target = client.target
     db = target.worker("database", sqlite_path=sqlite_path)
     args = argparse.Namespace(
         sqlite_path=sqlite_path, db_password_file=None, db_no_password=False,
@@ -134,10 +141,10 @@ def interactive_database(target, command, sqlite_path):
             args.pg_container = input("PostgreSQL client container (Enter for host): ").strip() or None
             args.db_user = input("PostgreSQL backup role (Enter for configured owner): ").strip() or None
         confirm(f"Back up the {db['type']} database on {target.label}?")
-    return database_command(target, command, args)
+    return database_command(target, audit, command, args, db=db, actor=client.actor)
 
 
-def interactive(client, mode, sqlite_path=None):
+def interactive(client, audit, mode, sqlite_path=None):
     actions = {"0": "Exit", "1": "List users", "2": "User details", "3": "Database backup", "4": "Read-only report"}
     actions.update({str(index): CHANGES[action] for index, action in enumerate(CHANGES, 5)})
     while True:
@@ -161,13 +168,13 @@ def interactive(client, mode, sqlite_path=None):
             elif choice == "2":
                 show(client.info(input("User ID: ")))
             elif choice in ("3", "4"):
-                show(interactive_database(client.target, "backup" if choice == "3" else "report", sqlite_path))
+                show(interactive_database(client, audit, "backup" if choice == "3" else "report", sqlite_path))
             elif choice in actions:
                 action = tuple(CHANGES)[int(choice) - 5]
                 user = input("User ID: ")
                 admin = action == "create" and input("Grant administrator access? [y/N]: ").strip().lower() in ("y", "yes")
                 external = action == "reactivate" and input("Use external login? [y/N]: ").strip().lower() in ("y", "yes")
-                show(apply_change(client, action, user, admin=admin, external_auth=external))
+                show(apply_change(client, audit, action, user, admin=admin, external_auth=external))
             else:
                 print("Choose a listed action.", file=sys.stderr)
         except ManagerError as error:
@@ -178,9 +185,10 @@ def main(argv=None):
     root = parser()
     args = root.parse_args(argv)
     command = args.command or "menu"
+    audit = AuditLog(args.audit_log)
     try:
         if command == "menu" and not sys.stdin.isatty():
-            raise ManagerError("The menu needs a terminal; see --help for commands.", 2)
+            raise ManagerError("The menu needs a terminal. See --help for commands.", 2)
         if command == "list" and args.cursor is not None and args.cursor < 0:
             raise ManagerError("Use a nonnegative cursor from the previous page.", 2)
         if args.server_url:
@@ -196,21 +204,21 @@ def main(argv=None):
             show(result, machine=args.json)
             return 0
         if command in ("backup", "report"):
-            show(database_command(target, command, args), machine=args.json)
+            show(database_command(target, audit, command, args), machine=args.json)
             return 0
         token = secret("Synapse administrator token", args.token_file)
         client = Accounts(target, token, args.server_url)
         client.verify_admin()
         if command == "menu":
             print(f"Target: {target.label} via {client.url}")
-            interactive(client, getattr(args, "ui", "auto"), args.sqlite_path)
+            interactive(client, audit, getattr(args, "ui", "auto"), args.sqlite_path)
         elif command == "list":
             show(client.list_page(size=args.limit, cursor=args.cursor, search=args.search, state=args.state), machine=args.json)
         elif command == "info":
             show(client.info(args.user), machine=args.json)
         else:
             show(apply_change(
-                client, command, args.user, yes=args.yes, admin=getattr(args, "admin", False),
+                client, audit, command, args.user, yes=args.yes, admin=getattr(args, "admin", False),
                 password_file=getattr(args, "password_file", None), external_auth=getattr(args, "external_auth", False),
             ), machine=args.json)
         return 0
