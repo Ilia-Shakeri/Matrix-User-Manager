@@ -96,6 +96,34 @@ class AccountsTests(unittest.TestCase):
             client.change("lock", "demo")
         call.assert_not_called()
 
+    def test_rate_limited_read_gets_one_retry_and_write_does_not(self):
+        limited = {"status": 429, "body": {"errcode": "M_LIMIT_EXCEEDED"}, "retry_after_ms": 10}
+        result = {"status": 200, "body": {"name": "demo"}}
+        self.accounts.target.worker = Mock(side_effect=[limited, result])
+        with patch("matrix_manager.accounts.time.sleep") as wait:
+            self.assertEqual(self.accounts.call("GET", "/test"), result["body"])
+        wait.assert_called_once_with(0.01)
+        self.accounts.target.worker = Mock(return_value=limited)
+        with self.assertRaisesRegex(APIError, "0.01 seconds"):
+            self.accounts.call("POST", "/test")
+        self.accounts.target.worker.assert_called_once()
+
+    def test_mutation_transport_failure_has_unknown_outcome(self):
+        self.accounts.target.worker = Mock(side_effect=ManagerError("timeout", kind="timeout"))
+        with self.assertRaises(ManagerError) as error:
+            self.accounts.call("PUT", "/test")
+        self.assertEqual(error.exception.outcome, "unknown")
+
+    def test_info_returns_only_safe_fields_by_default(self):
+        with patch.object(self.accounts, "call", side_effect=[
+            {"name": "@demo:example.test", "threepids": ["private"]},
+            {"devices": [{"device_id": "id", "last_seen_ip": "192.0.2.1"}]},
+            {"memberships": {}},
+        ]):
+            output = self.accounts.info("demo")
+        self.assertNotIn("threepids", output["account"])
+        self.assertEqual(output["devices"], [{"device_id": "id"}])
+
     def test_a_restricted_administrator_cannot_mutate(self):
         self.accounts.actor = "@admin:example.test"
         with patch.object(self.accounts, "verify_admin"), patch.object(

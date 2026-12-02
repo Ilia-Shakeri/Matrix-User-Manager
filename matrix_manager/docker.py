@@ -7,6 +7,7 @@ from pathlib import Path, PurePosixPath
 import re
 import queue
 import subprocess
+import sys
 import threading
 
 from .runtime import ManagerError
@@ -36,6 +37,45 @@ sys.stdin.buffer.read(1)
 """
 
 
+def decode_worker_reply(output):
+    try:
+        response = json.loads(output)
+        if "error" in response:
+            error = response["error"]
+            raise ManagerError(error["message"], error["code"],
+                               kind=error["kind"], outcome=error["outcome"], result=error.get("result"))
+        return response["result"]
+    except (ValueError, KeyError, TypeError):
+        raise ManagerError("Unexpected response from the worker.", kind="invalid_response") from None
+
+
+def process_error(operation, returncode, output):
+    details = output.lower() if output else b""
+    if returncode in {124, 137}:
+        return ManagerError(f"{operation} reached its time limit.", kind="timeout")
+    if any(fragment in details for fragment in (b"permission denied", b"access denied", b"authentication failed")):
+        return ManagerError(f"{operation} denied access. Check permissions and credentials.", 6)
+    if any(fragment in details for fragment in (b"connection refused", b"could not connect", b"could not translate host name",
+                                                 b"cannot connect to the docker daemon")):
+        return ManagerError(f"{operation} could not reach its target.", kind="connection")
+    if any(fragment in details for fragment in (b"no such container", b"no such object")):
+        return ManagerError(f"{operation} could not find the selected container.", 4)
+    return ManagerError(f"{operation} failed (exit {returncode}). Check target and configuration.")
+
+
+def host_read(request):
+    payload = json.dumps({"action": "host_http", "request": request}).encode()
+    try:
+        completed = subprocess.run(
+            [sys.executable, str(WORKER)], input=payload, capture_output=True, timeout=40, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise ManagerError("The Synapse read reached its time limit.", kind="timeout") from None
+    if completed.returncode:
+        raise process_error("Synapse HTTP worker", completed.returncode, completed.stderr)
+    return decode_worker_reply(completed.stdout)
+
+
 class Docker:
     def __init__(self, context=None):
         self.command = ["docker", "--context", context] if context else ["docker"]
@@ -44,15 +84,15 @@ class Docker:
         try:
             completed = subprocess.run(
                 self.command + args, input=payload, stdin=stdin, stdout=output,
-                stderr=subprocess.DEVNULL, timeout=timeout, check=False,
+                stderr=subprocess.PIPE, timeout=timeout, check=False,
             )
         except FileNotFoundError:
             raise ManagerError("Docker CLI is required.", 2) from None
         except subprocess.TimeoutExpired:
-            raise ManagerError("Docker operation timed out. Check server state before retrying.") from None
+            raise ManagerError("Docker operation timed out. Check server state before retrying.", kind="timeout") from None
         if completed.returncode:
             operation = next((name for name in ("pg_dump", "pg_restore") if name in args), args[0])
-            raise ManagerError(f"Docker {operation} failed (exit {completed.returncode}). Check the target and access.")
+            raise process_error("Docker " + operation, completed.returncode, completed.stderr)
         return completed.stdout
 
     def inspect(self, name):
@@ -83,13 +123,7 @@ class Docker:
             ["exec", "-i", container_id, "python3", "-c", WORKER.read_text(encoding="utf-8")],
             payload=json.dumps(request).encode(), timeout=timeout,
         )
-        try:
-            response = json.loads(output)
-            if "error" in response:
-                raise ManagerError(response["error"], response.get("exit_code", 1))
-            return response["result"]
-        except (ValueError, KeyError, TypeError):
-            raise ManagerError("Unexpected response from the Synapse container.") from None
+        return decode_worker_reply(output)
 
     def stream_worker(self, container_id, request, output, timeout):
         self.run(

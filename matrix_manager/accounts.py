@@ -1,9 +1,11 @@
 """Use the Synapse admin endpoints for all account changes."""
 
 import re
+import time
 from urllib.parse import quote, urlencode
 
-from .runtime import ManagerError, synapse_request, validate_url
+from .docker import host_read
+from .runtime import ManagerError, validate_url
 
 
 USER_API = "/_synapse/admin/v2/users"
@@ -18,22 +20,26 @@ STATES = {
 
 
 class APIError(ManagerError):
-    def __init__(self, status, code, method):
+    def __init__(self, status, code, method, delay=None):
         self.status = status
         self.code = code
-        if code == "M_USER_IN_USE" or status == 409:
+        if code == "M_USER_IN_USE":
             super().__init__("The user already exists.", 5)
+        elif status == 409:
+            super().__init__("Synapse reported an account state conflict.", 5)
         elif status == 404:
             super().__init__("Account or Synapse endpoint not found.", 4)
         elif status in {401, 403}:
             super().__init__("Synapse denied access. Check the administrator token and server policy.", 6)
         elif status == 429:
-            super().__init__("Synapse rate limited the request. Retry later.")
+            hint = f" Wait at least {delay / 1000:g} seconds." if type(delay) is int and 0 <= delay < 86_400_000 else ""
+            super().__init__("Synapse rate limited the request." + hint, kind="rate_limited")
         elif 400 <= status < 500:
             super().__init__(f"Synapse rejected the request (HTTP {status}). Check the input and server policy.", 2)
         else:
             note = " Check account state before retrying." if method != "GET" else ""
-            super().__init__(f"Synapse request failed (HTTP {status})." + note)
+            super().__init__(f"Synapse request failed (HTTP {status})." + note, kind="server_error",
+                             outcome="unknown" if method != "GET" else "failed")
 
 
 class Accounts:
@@ -58,13 +64,22 @@ class Accounts:
             "url": self.url, "method": method, "path": path,
             "token": self.token if authenticated else None, "body": body,
         }
-        if self.in_container:
-            response = self.target.worker("http", request=request)
-        else:
-            response = synapse_request(**request)
+        def send():
+            return self.target.worker("http", request=request) if self.in_container else host_read(request)
+
+        try:
+            response = send()
+            delay = response.get("retry_after_ms")
+            if method == "GET" and response["status"] == 429 and type(delay) is int and 0 <= delay <= 1500:
+                time.sleep(delay / 1000)
+                response = send()
+        except ManagerError as error:
+            if method != "GET" and error.kind in {"timeout", "connection", "invalid_response"}:
+                error.outcome = "unknown"
+            raise
         status, result = response["status"], response["body"]
         if not 200 <= status < 300:
-            raise APIError(status, result.get("errcode"), method)
+            raise APIError(status, result.get("errcode"), method, response.get("retry_after_ms"))
         return result
 
     def verify_admin(self):
@@ -120,13 +135,8 @@ class Accounts:
         if profile.get(field) != expected:
             raise ManagerError("Synapse accepted the change. The account does not show the expected state.", 7)
 
-    def info(self, entered):
-        user_id = self.user_id(entered)
-        profile = self._profile(user_id)
+    def room_memberships(self, user_id):
         escaped = quote(user_id, safe="")
-        devices = self.call("GET", "/_synapse/admin/v2/users/" + escaped + "/devices").get("devices")
-        if not isinstance(devices, list):
-            raise ManagerError("Synapse returned invalid device data.")
         try:
             membership = self.call("GET", "/_synapse/admin/v1/users/" + escaped + "/memberships")
             rooms = membership.get("memberships")
@@ -139,7 +149,24 @@ class Accounts:
             rooms = dict.fromkeys(joined, "join")
         if not isinstance(rooms, dict):
             raise ManagerError("Synapse returned invalid membership data.")
-        return {"account": profile, "devices": devices, "memberships": rooms}
+        return rooms
+
+    def info(self, entered, *, include_private=False):
+        user_id = self.user_id(entered)
+        profile = self._profile(user_id)
+        escaped = quote(user_id, safe="")
+        devices = self.call("GET", "/_synapse/admin/v2/users/" + escaped + "/devices").get("devices")
+        if not isinstance(devices, list):
+            raise ManagerError("Synapse returned invalid device data.")
+        if not all(isinstance(device, dict) for device in devices):
+            raise ManagerError("Synapse returned invalid device data.")
+        if not include_private:
+            public_profile = {"name", "displayname", "avatar_url", "admin", "deactivated", "locked",
+                              "suspended", "creation_ts", "user_type", "is_guest", "erased", "approved"}
+            public_device = {"device_id", "display_name", "last_seen_ts", "user_id"}
+            profile = {key: value for key, value in profile.items() if key in public_profile}
+            devices = [{key: value for key, value in item.items() if key in public_device} for item in devices]
+        return {"account": profile, "devices": devices, "memberships": self.room_memberships(user_id)}
 
     def list_page(self, *, size=25, cursor=None, search=None, state="all"):
         if not 1 <= size <= 100:
@@ -177,7 +204,12 @@ class Accounts:
         self.require_local_passwords()
         user_id = self.user_id(entered, create=True)
         localpart = user_id[1:].partition(":")[0]
-        response = self.target.worker("register", url=self.url, localpart=localpart, password=password, admin=admin)
+        try:
+            response = self.target.worker("register", url=self.url, localpart=localpart, password=password, admin=admin)
+        except ManagerError as error:
+            if error.kind in {"timeout", "connection", "invalid_response"}:
+                error.outcome = "unknown"
+            raise
         status, result = response["status"], response["body"]
         if not 200 <= status < 300:
             raise APIError(status, result.get("errcode"), "POST")
@@ -226,4 +258,11 @@ class Accounts:
             raise ManagerError("Unknown account operation.", 2)
         if action in STATES:
             self._verify_state(user_id, *STATES[action])
-        return {"action": action, "user_id": user_id}
+        result = {"action": action, "user_id": user_id}
+        if action == "deactivate":
+            try:
+                rooms = self.room_memberships(user_id)
+                result["room_departures"] = "pending" if "join" in rooms.values() else "complete"
+            except ManagerError:
+                result["room_departures"] = "unknown"
+        return result

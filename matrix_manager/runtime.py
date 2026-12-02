@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import sqlite3
 import sys
 import tempfile
@@ -29,9 +30,18 @@ POSTGRES_IDENTITY_SQL = (
 class ManagerError(Exception):
     """An error safe to show to the operator."""
 
-    def __init__(self, message, exit_code=1):
+    def __init__(self, message, exit_code=1, *, kind=None, outcome=None, result=None):
         super().__init__(message)
         self.exit_code = exit_code
+        self.kind = kind or {1: "operation_failed", 2: "invalid_input", 3: "cancelled",
+                             4: "not_found", 5: "conflict", 6: "access_denied",
+                             7: "verification_incomplete"}.get(exit_code, "operation_failed")
+        self.outcome = outcome or ("accepted" if exit_code == 7 else "failed")
+        self.result = result
+
+    def as_record(self):
+        return {"message": str(self), "code": self.exit_code, "kind": self.kind,
+                "outcome": self.outcome, "result": self.result}
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -79,20 +89,29 @@ def synapse_request(url, method, path, token=None, body=None, timeout=30):
         with response:
             data = response.read(8 * 1024 * 1024 + 1)
             status = response.code
-    except (OSError, http.client.HTTPException):
+            retry_after = response.headers.get("Retry-After")
+    except (OSError, http.client.HTTPException) as error:
         note = " Check account state before retrying." if method != "GET" else ""
-        raise ManagerError("Could not complete the Synapse request." + note) from None
+        kind = "timeout" if isinstance(error, TimeoutError) or isinstance(getattr(error, "reason", None), TimeoutError) else "connection"
+        raise ManagerError("Could not complete the Synapse request." + note, kind=kind,
+                           outcome="unknown" if method != "GET" else "failed") from None
     if len(data) > 8 * 1024 * 1024:
-        raise ManagerError("Synapse response exceeded the size limit.")
+        raise ManagerError("Synapse response exceeded the size limit.", kind="invalid_response",
+                           outcome="unknown" if method != "GET" else "failed")
     try:
         payload = json.loads(data)
     except (ValueError, UnicodeError):
         if 200 <= status < 300:
-            raise ManagerError("Synapse returned invalid JSON.") from None
+            raise ManagerError("Synapse returned invalid JSON.", kind="invalid_response",
+                               outcome="unknown" if method != "GET" else "failed") from None
         payload = {}
     if not isinstance(payload, dict):
-        raise ManagerError("Synapse returned an unexpected response.")
-    return {"status": status, "body": payload}
+        raise ManagerError("Synapse returned an unexpected response.", kind="invalid_response",
+                           outcome="unknown" if method != "GET" else "failed")
+    delay = payload.get("retry_after_ms")
+    if retry_after and retry_after.isascii() and retry_after.isdigit() and len(retry_after) < 7:
+        delay = int(retry_after) * 1000
+    return {"status": status, "body": payload, "retry_after_ms": delay}
 
 
 def load_config(paths):
@@ -312,6 +331,42 @@ def wait_for_sqlite_profile_index(config, sqlite_path=None, timeout=30):
         connection.close()
 
 
+def wait_for_postgres_profile_index(config, timeout=30):
+    import psycopg2
+
+    settings = database_settings(config)
+    auth = (config["database"].get("args") or {})
+    options = postgres_arguments(settings)
+    if settings["user"]:
+        options["user"] = settings["user"]
+    if "password" in auth:
+        options["password"] = auth["password"]
+    deadline = time.monotonic() + timeout
+    try:
+        connection = psycopg2.connect(**options, connect_timeout=5)
+        try:
+            connection.set_session(readonly=True, autocommit=True)
+            with connection.cursor() as cursor:
+                cursor.execute("SET statement_timeout = '2s'")
+                while True:
+                    cursor.execute(
+                        "SELECT 1 FROM pg_catalog.pg_index i "
+                        "JOIN pg_catalog.pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=i.indkey[0] "
+                        "WHERE i.indrelid=to_regclass('public.profiles') AND a.attname='full_user_id' "
+                        "AND i.indisunique AND i.indisvalid AND i.indisready AND i.indnkeyatts=1 "
+                        "AND i.indpred IS NULL AND i.indexprs IS NULL LIMIT 1"
+                    )
+                    if cursor.fetchone():
+                        return
+                    if time.monotonic() >= deadline:
+                        raise ManagerError("Wait for Synapse to finish its PostgreSQL profile index before reactivating the account.", 2)
+                    time.sleep(0.5)
+        finally:
+            connection.close()
+    except psycopg2.Error:
+        raise ManagerError("Cannot verify the PostgreSQL profiles table before reactivation.", 2) from None
+
+
 def sqlite_backup(path, timeout):
     deadline = time.monotonic() + timeout
 
@@ -377,6 +432,10 @@ def postgres_report(settings, report, user, password, allow_insecure=False):
 
 def dispatch(request):
     action = request["action"]
+    if action == "host_http":
+        if request["request"]["method"] != "GET":
+            raise ManagerError("Host requests are limited to read operations.", 2)
+        return synapse_request(**request["request"])
     config = load_config(request["config"])
     stamp = hashlib.sha256(json.dumps(config, sort_keys=True, default=str).encode()).hexdigest()
     if request.get("expected_stamp") is not None and stamp != request["expected_stamp"]:
@@ -391,7 +450,24 @@ def dispatch(request):
             return synapse_request(**request["request"])
         return register_account(config, request)
     if action == "reactivation_readiness":
+        if (config.get("database") or {}).get("name") == "psycopg2":
+            return wait_for_postgres_profile_index(config)
         return wait_for_sqlite_profile_index(config, request.get("sqlite_path"))
+    if action == "doctor":
+        result = {"runtime": sys.version.split()[0], "listener": "unknown",
+                  "postgres_client": {name: bool(shutil.which(name)) for name in ("psql", "pg_dump", "pg_restore")}}
+        url = listener_url(config)
+        if url:
+            try:
+                status = synapse_request(url, "GET", "/_matrix/client/versions", timeout=5)["status"]
+                result["listener"] = "reachable" if status == 200 else "unexpected_response"
+            except ManagerError as error:
+                result["listener"] = error.kind
+        try:
+            result["database"] = database_settings(config, request.get("sqlite_path"))
+        except ManagerError as error:
+            result["database"] = {"error": error.as_record()}
+        return result
     settings = database_settings(config, request.get("sqlite_path"))
     if action == "database":
         return settings
@@ -409,15 +485,29 @@ def dispatch(request):
             rows = postgres_report(settings, report, request.get("user"), request.get("password"),
                                    request.get("allow_insecure", False))
         limit = report["limit"]
-        return {"columns": report["columns"], "rows": rows[:limit], "truncated": len(rows) > limit}
+        truncated = len(rows) > limit
+        return {"columns": report["columns"], "rows": rows[:limit], "truncated": truncated,
+                "next_offset": report.get("offset", 0) + limit if truncated else None}
     raise ManagerError("Unknown container operation.")
 
 
-if __name__ == "__main__":
+def worker_main():
     binary = False
     try:
         request = json.load(sys.stdin)
-        binary = request["action"] == "sqlite_backup"
+        action = request["action"]
+        binary = action == "sqlite_backup"
+        if hasattr(signal, "SIGALRM"):
+            mutating = action == "register" or (
+                action == "http" and request["request"]["method"] != "GET"
+            )
+
+            def expired(_signal, _frame):
+                raise ManagerError("The operation reached its time limit.", kind="timeout",
+                                   outcome="unknown" if mutating else "failed")
+
+            signal.signal(signal.SIGALRM, expired)
+            signal.alarm(request["timeout"] if binary else 35)
         if binary:
             settings = dispatch({**request, "action": "database"})
             if settings != request["database"] or settings["type"] != "sqlite":
@@ -427,9 +517,16 @@ if __name__ == "__main__":
             sys.stdout.write(json.dumps({"result": dispatch(request)}))
     except ManagerError as error:
         if binary:
-            sys.exit(error.exit_code)
-        json.dump({"error": str(error), "exit_code": error.exit_code}, sys.stdout)
+            sys.exit(124 if error.kind == "timeout" else error.exit_code)
+        json.dump({"error": error.as_record()}, sys.stdout)
     except (ImportError, OSError, TypeError, ValueError, KeyError, AttributeError, sqlite3.Error):
         if binary:
             sys.exit(1)
-        json.dump({"error": "Container operation failed. Check setup and dependencies."}, sys.stdout)
+        json.dump({"error": ManagerError("Worker operation failed. Check setup and dependencies.").as_record()}, sys.stdout)
+    finally:
+        if hasattr(signal, "SIGALRM"):
+            signal.alarm(0)
+
+
+if __name__ == "__main__":
+    worker_main()

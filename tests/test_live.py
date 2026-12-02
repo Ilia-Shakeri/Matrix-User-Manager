@@ -149,7 +149,7 @@ class Stack:
             raise AssertionError(f"{args[0]} exit {result.returncode} wanted {expected}: {result.stderr}")
         return json.loads(result.stdout) if result.stdout else None
 
-    def terminal(self, mode):
+    def terminal(self, mode, *, columns=80, inputs=None):
         import fcntl
         import pty
         import select
@@ -159,13 +159,15 @@ class Stack:
         pid, master = pty.fork()
         if pid == 0:
             try:
-                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
                 os.chdir(self.directory)
                 os.execvpe("bash", ["bash", str(LAUNCHER), *self.options(), "menu", "--ui", mode],
                            {**os.environ, "TERM": "xterm"})
             finally:
                 os._exit(127)
         marker, response = (b"<Cancel>", b"\r") if mode == "whiptail" else (b"Choice:", b"0\n")
+        if inputs is not None:
+            marker, response = b"Choice:", inputs
         buffer = b""
         submitted = False
         reaped = False
@@ -195,8 +197,17 @@ class Stack:
 @unittest.skipUnless(os.getenv("MATRIX_MANAGER_LIVE") == "1", "requires Docker and explicitly isolated fixtures")
 class LiveAccounts(unittest.TestCase):
     def test_account_lifecycle_on_fresh_synapse(self):
+        self.account_lifecycle(postgres=False)
+
+    def test_account_lifecycle_on_postgres(self):
+        self.account_lifecycle(postgres=True)
+
+    def account_lifecycle(self, postgres):
         stack = Stack(self)
-        stack.start()
+        stack.start(postgres=postgres)
+        doctor = stack.cli("doctor", authentication=False)
+        self.assertEqual(doctor["checks"]["listener"], "reachable")
+        self.assertEqual(doctor["checks"]["database"]["type"], "postgres" if postgres else "sqlite")
         target = stack.cli("target", authentication=False)
         self.assertEqual(target["server_name"], DOMAIN)
         initial = stack.private("first-password", "first ' fixture password")
@@ -234,7 +245,8 @@ class LiveAccounts(unittest.TestCase):
         stack.cli("unlock", username, "--yes")
         stack.cli("suspend", username, "--yes")
         stack.cli("unsuspend", username, "--yes")
-        stack.cli("deactivate", username, "--yes")
+        deactivated = stack.cli("deactivate", username, "--yes")
+        self.assertEqual(deactivated["room_departures"], "complete")
         self.assertTrue(stack.cli("info", username)["account"]["deactivated"])
         self.assertEqual(stack.cli("info", username)["devices"], [])
         stack.cli("reactivate", username, "--password-file", str(initial), "--yes")
@@ -253,6 +265,15 @@ class LiveAccounts(unittest.TestCase):
             status, output = stack.terminal("whiptail")
             self.assertEqual(status, 0)
             self.assertIn(b"<Cancel>", output)
+
+    def test_small_terminal_defaults_to_no_on_mutation(self):
+        stack = Stack(self)
+        stack.start()
+        status, output = stack.terminal("auto", columns=40, inputs=b"x\n5\nnew-member\n\n\n0\n")
+        self.assertEqual(status, 0)
+        self.assertIn(b"Choose a listed action.", output)
+        self.assertIn(b"Cancelled.", output)
+        stack.cli("info", "new-member", expected=4)
 
     def test_account_mutations_share_one_container_lock(self):
         stack = Stack(self)

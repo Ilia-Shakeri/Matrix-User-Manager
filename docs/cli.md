@@ -27,6 +27,8 @@ Put global options before the command.
 
 `menu` is the default command and requires a terminal. It accepts `--ui auto`, `--ui text`, and `--ui whiptail`. Set `--ui text` to use the plain prompt on any terminal.
 
+Run `doctor` to check the resolved configuration, listener, database target, and PostgreSQL client tools. It reports connectivity without printing credentials.
+
 ## Account commands
 
 Enter a local name such as `alice` or a full ID such as `@alice:example.org`. The ID and administrator token must belong to the selected server.
@@ -34,12 +36,12 @@ Enter a local name such as `alice` or a full ID such as `@alice:example.org`. Th
 | Command | What it does |
 | --- | --- |
 | `list` | Page through accounts. Use `--search`, `--state`, `--limit`, or `--cursor`. |
-| `info USER` | Show the profile, devices, and current room membership. |
+| `info USER` | Show the profile, devices, and current room membership. Select `--include-private` when you need external identifiers or device addresses. |
 | `create USER` | Register a new account. Use `--admin` to grant administrator access. |
 | `reset-password USER` | Set a new password and sign out existing devices. |
 | `lock USER` / `unlock USER` | Toggle the account lock. |
 | `suspend USER` / `unsuspend USER` | Toggle limits on activities such as sending messages and joining rooms. |
-| `deactivate USER` | Clear the password, revoke sessions, remove devices, and queue room departures. |
+| `deactivate USER` | Clear the password, revoke sessions, remove device keys and linked identifiers, and queue room departures. The result includes the observed room departure state. |
 | `reactivate USER` | Restore account access. Supply a new password for local login. |
 
 Account changes ask for confirmation, with No as the default. Use `--yes` after confirming the target in your script. Use another administrator to reset, lock, suspend, or deactivate the account that owns your current token.
@@ -75,6 +77,8 @@ Keep tokens and passwords in owner-only files with mode `0600` on Linux. For int
 
 The optional audit log records the operation, target, time, and outcome. Account receipts also identify the operator and target user. Passwords, tokens, and raw SQL stay out of these receipts. Restrict access to this file since it contains account identifiers.
 
+For `--json`, operation errors go to stderr with `kind`, `code`, `outcome`, and `message`. When a successful operation loses its final audit receipt, the error also contains the available result, such as the path of a completed backup. On `outcome: unknown` after a write, read back the account before retrying. Short rate limits on reads can be retried once. Account writes are sent once.
+
 ### Exit codes
 
 | Code | Meaning |
@@ -96,5 +100,5 @@ The optional audit log records the operation, target, time, and outcome. Account
 | Config file is missing | Pass the running server's absolute `--config` path or directory. |
 | No loopback listener was found | Configure a client listener inside the Synapse container for account changes. For reads, pass an explicit `--server-url`. |
 | Token is rejected | Confirm it belongs to a Synapse administrator on the server shown by `target`. |
-| Reactivation is waiting on a new SQLite server | Let Synapse finish building its profile index, then retry. Pass `--sqlite-path` for a relative database path in the config. |
+| Reactivation is waiting on a new server | Let Synapse finish building its profile index, then retry. Use `doctor` to verify the configured database. |
 | Reports or backups cannot connect | Run `target --database` and check the role, path, or client host. See the [database guide](database.md). |

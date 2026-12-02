@@ -21,7 +21,7 @@ Non-loopback PostgreSQL connections use `sslmode: verify-full`. If you control a
 
 `report` accepts a single `SELECT` from `users`. You can select `name`, `admin`, `deactivated`, `creation_ts`, and `user_type`. Use `*` to select all five fields. `creation_ts` is a Unix timestamp in seconds.
 
-Use simple comparisons in `WHERE`, join them with `AND`, or use `LIKE` on text fields. Quote text with single quotes and double any single quote inside a value. The query accepts one `ORDER BY` column. The default `LIMIT` is 100 and the maximum is 500.
+Use simple comparisons in `WHERE`, join them with `AND`, or use `LIKE` on text fields. Test missing values with `IS NULL` or `IS NOT NULL`. Text matches follow the database collation and its `LIKE` behavior. Quote text with single quotes and double any single quote inside a value. The query accepts one `ORDER BY` column. The default `LIMIT` is 100 and the maximum is 500. Pass the previous result's `next_offset` as `--offset` to get the next page.
 
 The JSON response includes the columns in query order, rows as arrays, and a `truncated` flag. For example, a single matching account looks like this.
 
@@ -29,7 +29,8 @@ The JSON response includes the columns in query order, rows as arrays, and a `tr
 {
   "columns": ["name", "admin"],
   "rows": [["@alice:example.org", 0]],
-  "truncated": false
+  "truncated": false,
+  "next_offset": null
 }
 ```
 
@@ -63,7 +64,7 @@ For SQLite, run the backup from the host that can access the Synapse container.
   --directory /secure/backups
 ```
 
-For PostgreSQL, install `psql`, `pg_dump`, and `pg_restore` on the host or in an explicit client container. For a loopback or Unix-socket database, use the selected Synapse container as the client so the tools see the same local endpoint.
+For PostgreSQL, install `psql`, `pg_dump`, and `pg_restore` on the host or in an explicit client container. Client containers also need `timeout` so backup operations end even if the caller disconnects. For a loopback or Unix-socket database, use the selected Synapse container as the client so the tools see the same local endpoint.
 
 ```bash
 ./matrix_user_manager.sh --container synapse --json backup \

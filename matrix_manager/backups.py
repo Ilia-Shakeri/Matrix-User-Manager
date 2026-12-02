@@ -14,6 +14,7 @@ import time
 import uuid
 
 from . import __version__
+from .docker import process_error
 from .runtime import (ManagerError, POSTGRES_IDENTITY_SQL, local_postgres_host,
                       require_postgres_transport, sqlite_readonly, validate_sqlite)
 
@@ -21,11 +22,13 @@ from .runtime import (ManagerError, POSTGRES_IDENTITY_SQL, local_postgres_host,
 BACKUP_DIRECTORY = Path.home() / ".local" / "state" / "matrix-user-manager" / "backups"
 PG_SHELL = """set -eu
 umask 077
+seconds="$1"
+shift
 directory=$(mktemp -d)
 trap 'rm -f -- "$directory/pgpass"; rmdir -- "$directory"' EXIT
 trap 'exit 1' HUP INT TERM
 cat > "$directory/pgpass"
-env -i PATH="$PATH" HOME="${HOME:-/}" PGPASSFILE="$directory/pgpass" "$@"
+timeout -k 2 "$seconds" env -i PATH="$PATH" HOME="${HOME:-/}" PGPASSFILE="$directory/pgpass" "$@"
 """
 
 
@@ -86,15 +89,15 @@ def pg_options(settings):
 def host_command(command, *, timeout, env=None, stdin=None, stdout=subprocess.DEVNULL):
     try:
         result = subprocess.run(
-            command, stdin=stdin, stdout=stdout, stderr=subprocess.DEVNULL,
+            command, stdin=stdin, stdout=stdout, stderr=subprocess.PIPE,
             env=env, timeout=timeout, check=False,
         )
     except FileNotFoundError:
         raise ManagerError(f"Install the PostgreSQL client tool {command[0]} or use --pg-container.", 2) from None
     except subprocess.TimeoutExpired:
-        raise ManagerError(f"{command[0]} timed out.") from None
+        raise ManagerError(f"{command[0]} timed out.", kind="timeout") from None
     if result.returncode:
-        raise ManagerError(f"{command[0]} failed (exit {result.returncode}). Check PostgreSQL settings and access.")
+        raise process_error(command[0], result.returncode, result.stderr)
     return result.stdout
 
 
@@ -102,8 +105,8 @@ def pg_command(target, command, credentials, options, timeout, *, client_contain
     if client_container:
         arguments = [f"{key}={value}" for key, value in options.items()]
         return target.docker.run(
-            ["exec", "-i", client_container, "sh", "-c", PG_SHELL, "sh", *arguments, *command],
-            payload=credentials, output=output, timeout=timeout,
+            ["exec", "-i", client_container, "sh", "-c", PG_SHELL, "sh", str(timeout), *arguments, *command],
+            payload=credentials, output=output, timeout=timeout + 8,
         )
     else:
         with tempfile.TemporaryDirectory(prefix="matrix-manager-") as directory:
@@ -174,8 +177,8 @@ def verify_postgres(target, path, timeout, client_container=None):
         stream.seek(0)
         if client_container:
             target.docker.run(
-                ["exec", "-i", client_container, "pg_restore", "--file=/dev/null"],
-                stdin=stream, output=subprocess.DEVNULL, timeout=timeout,
+                ["exec", "-i", client_container, "timeout", "-k", "2", str(timeout), "pg_restore", "--file=/dev/null"],
+                stdin=stream, output=subprocess.DEVNULL, timeout=timeout + 8,
             )
         else:
             host_command(["pg_restore", "--file=" + os.devnull], stdin=stream, timeout=timeout)

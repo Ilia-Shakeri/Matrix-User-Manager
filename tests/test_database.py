@@ -13,6 +13,13 @@ from matrix_manager.runtime import (active_sqlite_path, ManagerError, database_s
 
 
 class ReportTests(unittest.TestCase):
+    def test_null_filters_and_paging_remain_parameterized(self):
+        report = compile_report("SELECT name FROM users WHERE user_type IS NULL ORDER BY name LIMIT 5", offset=15)
+        self.assertIn("user_type IS NULL", report["statement"])
+        self.assertTrue(report["statement"].endswith("LIMIT ? OFFSET ?"))
+        self.assertEqual(report["parameters"], [6, 15])
+        self.assertEqual(report["offset"], 15)
+
     def test_select_whitelists_columns_and_binds_quoted_values(self):
         result = compile_report("SELECT name, admin FROM users WHERE name LIKE 'A''B%' AND admin = 1 ORDER BY creation_ts DESC LIMIT 8;")
         self.assertEqual(result["columns"], ["name", "admin"])
