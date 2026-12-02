@@ -17,10 +17,10 @@ class Docker:
     def __init__(self, context=None):
         self.command = ["docker", "--context", context] if context else ["docker"]
 
-    def run(self, args, *, payload=None, output=subprocess.PIPE, timeout=30):
+    def run(self, args, *, payload=None, stdin=None, output=subprocess.PIPE, timeout=30):
         try:
             completed = subprocess.run(
-                self.command + args, input=payload, stdout=output,
+                self.command + args, input=payload, stdin=stdin, stdout=output,
                 stderr=subprocess.DEVNULL, timeout=timeout, check=False,
             )
         except FileNotFoundError:
@@ -67,6 +67,12 @@ class Docker:
         except (ValueError, KeyError, TypeError):
             raise ManagerError("Unexpected response from the Synapse container.") from None
 
+    def stream_worker(self, container_id, request, output, timeout):
+        self.run(
+            ["exec", "-i", container_id, "python3", "-c", WORKER.read_text(encoding="utf-8")],
+            payload=json.dumps(request).encode(), output=output, timeout=timeout,
+        )
+
 
 def config_paths(container, overrides):
     if overrides:
@@ -106,8 +112,11 @@ class Target:
         metadata = docker.worker(selected["Id"], {"action": "summary", "config": paths})
         return cls(docker, context, selected["Id"], selected["Name"].lstrip("/"), paths, metadata)
 
-    def worker(self, action):
-        return self.docker.worker(self.container_id, {"action": action, "config": self.configs})
+    def worker_request(self, action, **data):
+        return {"action": action, "config": self.configs, "expected_server": self.metadata["server_name"], **data}
+
+    def worker(self, action, **data):
+        return self.docker.worker(self.container_id, self.worker_request(action, **data))
 
     @property
     def label(self):

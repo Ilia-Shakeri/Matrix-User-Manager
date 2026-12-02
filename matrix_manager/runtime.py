@@ -6,7 +6,11 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import sqlite3
 import sys
+import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -146,23 +150,148 @@ def registration_secret(config):
     return secret
 
 
+def database_settings(config, sqlite_path=None):
+    if config.get("databases"):
+        raise ManagerError("Database operations require a single configured Synapse database.", 2)
+    database = config.get("database") or {}
+    settings = database.get("args") or {}
+    engine = database.get("name")
+    if engine == "sqlite3":
+        path = sqlite_path or settings.get("database")
+        if not isinstance(path, str) or not Path(path).is_absolute():
+            raise ManagerError("Set --sqlite-path to the absolute path of the active SQLite database.", 2)
+        return {"type": "sqlite", "path": path}
+    if engine == "psycopg2":
+        if sqlite_path:
+            raise ManagerError("--sqlite-path can only be used with SQLite.", 2)
+        name = settings.get("dbname") or settings.get("database")
+        if not isinstance(name, str) or not name or "=" in name or "://" in name:
+            raise ManagerError("Use a plain database name in the Synapse PostgreSQL config.", 2)
+        return {
+            "type": "postgres", "dbname": name, "host": settings.get("host"),
+            "port": settings.get("port") or 5432, "user": settings.get("user"),
+            **{key: settings[key] for key in ("sslmode", "sslrootcert", "sslcert", "sslkey") if key in settings},
+        }
+    raise ManagerError("Synapse must have an explicit SQLite or PostgreSQL database.", 2)
+
+
+def sqlite_readonly(path, seconds=5):
+    connection = sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True, timeout=seconds)
+    connection.execute("PRAGMA query_only=ON")
+    return connection
+
+
+def validate_sqlite(connection):
+    connection.execute("SELECT name FROM users LIMIT 0")
+
+
+def sqlite_backup(path, timeout):
+    deadline = time.monotonic() + timeout
+
+    def progress(_status, _remaining, _total):
+        if time.monotonic() > deadline:
+            raise ManagerError("SQLite backup timed out.")
+
+    with tempfile.TemporaryDirectory(prefix="matrix-manager-") as directory:
+        filename = Path(directory) / "backup.db"
+        source = sqlite_readonly(path)
+        destination = sqlite3.connect(filename)
+        try:
+            validate_sqlite(source)
+            source.backup(destination, pages=256, progress=progress, sleep=0.1)
+            destination.execute("PRAGMA journal_mode=DELETE")
+        finally:
+            destination.close()
+            source.close()
+        with filename.open("rb") as stream:
+            shutil.copyfileobj(stream, sys.stdout.buffer, length=1024 * 1024)
+
+
+def sqlite_report(path, report):
+    connection = sqlite_readonly(path)
+    deadline = time.monotonic() + 5
+    connection.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
+    try:
+        validate_sqlite(connection)
+        return connection.execute(report["statement"], report["parameters"]).fetchall()
+    finally:
+        connection.close()
+
+
+def postgres_report(settings, report, user, password):
+    import psycopg2
+
+    if not user or user == settings["user"]:
+        raise ManagerError("Select a dedicated PostgreSQL read role.", 2)
+    arguments = {key: value for key, value in settings.items() if key not in {"type", "user"} and value is not None}
+    try:
+        connection = psycopg2.connect(**arguments, user=user, password=password or "", connect_timeout=5)
+        try:
+            connection.set_session(readonly=True)
+            with connection.cursor() as cursor:
+                cursor.execute("SET LOCAL statement_timeout = '5s'")
+                cursor.execute("SET LOCAL lock_timeout = '2s'")
+                cursor.execute("SET LOCAL search_path TO pg_catalog, public")
+                cursor.execute(
+                    "SELECT current_database(), session_user, "
+                    "(rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls) "
+                    "FROM pg_catalog.pg_roles WHERE rolname = session_user"
+                )
+                if cursor.fetchone() != (settings["dbname"], user, False):
+                    raise ManagerError("PostgreSQL connection did not match the database and restricted role.", 2)
+                statement = report["statement"].replace(" FROM users", " FROM public.users").replace("?", "%s")
+                cursor.execute(statement, report["parameters"])
+                return cursor.fetchall()
+        finally:
+            connection.close()
+    except psycopg2.Error:
+        raise ManagerError("PostgreSQL report failed; check the read role, database and timeout.") from None
+
+
 def dispatch(request):
     action = request["action"]
     if action == "http":
         return synapse_request(**request["request"])
     config = load_config(request["config"])
+    if request.get("expected_server") is not None and config.get("server_name") != request["expected_server"]:
+        raise ManagerError("The selected Synapse server changed; resolve the target again.", 2)
     if action == "summary":
         return config_summary(config)
     if action == "registration_secret":
         return registration_secret(config)
+    settings = database_settings(config, request.get("sqlite_path"))
+    if action == "database":
+        return settings
+    if action == "report":
+        if settings != request["database"]:
+            raise ManagerError("The database target changed; resolve the target again.", 2)
+        report = request["report"]
+        if settings["type"] == "sqlite":
+            rows = sqlite_report(settings["path"], report)
+        else:
+            rows = postgres_report(settings, report, request.get("user"), request.get("password"))
+        limit = report["limit"]
+        return {"columns": report["columns"], "rows": rows[:limit], "truncated": len(rows) > limit}
     raise ManagerError("Unknown container operation.")
 
 
 if __name__ == "__main__":
+    binary = False
     try:
-        result = dispatch(json.load(sys.stdin))
-        json.dump({"result": result}, sys.stdout)
+        request = json.load(sys.stdin)
+        binary = request["action"] == "sqlite_backup"
+        if binary:
+            settings = dispatch({**request, "action": "database"})
+            if settings != request["database"] or settings["type"] != "sqlite":
+                raise ManagerError("The SQLite database target changed.", 2)
+            sqlite_backup(settings["path"], request["timeout"])
+        else:
+            sys.stdout.write(json.dumps({"result": dispatch(request)}))
     except ManagerError as error:
+        if binary:
+            sys.exit(error.exit_code)
         json.dump({"error": str(error), "exit_code": error.exit_code}, sys.stdout)
-    except (ImportError, OSError, TypeError, ValueError, KeyError, AttributeError):
+    except (ImportError, OSError, TypeError, ValueError, KeyError, AttributeError, sqlite3.Error):
+        if binary:
+            sys.exit(1)
         json.dump({"error": "Container operation failed; check setup and dependencies."}, sys.stdout)

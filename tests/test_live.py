@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,8 @@ DOMAIN = "matrix.test"
 ADMIN = "test-admin"
 ADMIN_PASS = "synthetic-admin-fixture"
 SHARED = "synthetic-registration-fixture"
+PG_PASS = r"synthetic:postgres\fixture"
+REPORT_PASS = "synthetic-report-fixture"
 
 
 def docker(*args, check=True, data=None):
@@ -35,10 +38,32 @@ class Stack:
     def __init__(self, case):
         self.name = "matrix-manager-test-" + uuid.uuid4().hex[:12]
         self.container = self.name + "-synapse"
+        self.pg = self.name + "-postgres"
+        self.network = self.name + "-network"
         self.directory = Path(case.enterContext(tempfile.TemporaryDirectory()))
-        case.addCleanup(docker, "rm", "-f", "-v", self.container, check=False)
+        case.addCleanup(self.cleanup)
 
-    def start(self):
+    def cleanup(self):
+        docker("rm", "-f", "-v", self.container, self.pg, check=False)
+        docker("network", "rm", self.network, check=False)
+
+    def start_postgres(self):
+        docker("network", "create", self.network)
+        docker("run", "-d", "--name", self.pg, "--network", self.network,
+               "--env", f"POSTGRES_PASSWORD={PG_PASS}", "postgres:16")
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if b"accepting connections" in docker("exec", self.pg, "pg_isready", "-h", "127.0.0.1", check=False):
+                break
+            time.sleep(0.5)
+        else:
+            raise RuntimeError("The test PostgreSQL server did not start.")
+        self.psql("postgres", "CREATE DATABASE synapse ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0")
+
+    def psql(self, database, sql):
+        return docker("exec", self.pg, "psql", "-XAt", "--set", "ON_ERROR_STOP=1", "-U", "postgres", "-d", database, "-c", sql)
+
+    def start(self, postgres=False):
         config = {
             "server_name": DOMAIN, "report_stats": False, "public_baseurl": "http://127.0.0.1:8008/",
             "pid_file": "/data/homeserver.pid", "media_store_path": "/data/media_store",
@@ -47,9 +72,16 @@ class Stack:
             "listeners": [{"port": 8008, "type": "http", "tls": False, "resources": [{"names": ["client"]}]}],
             "database": {"name": "sqlite3", "args": {"database": "/data/homeserver.db"}},
         }
+        network = []
+        if postgres:
+            self.start_postgres()
+            network = ["--network", self.network]
+            config["database"] = {"name": "psycopg2", "args": {
+                "user": "postgres", "password": PG_PASS, "host": self.pg, "database": "synapse",
+            }}
         (self.directory / "homeserver.yaml").write_text(json.dumps(config), encoding="utf-8")
         docker(
-            "run", "-d", "--name", self.container, "--publish", "127.0.0.1::8008",
+            "run", "-d", "--name", self.container, "--publish", "127.0.0.1::8008", *network,
             "--env", f"UID={os.getuid()}", "--env", f"GID={os.getgid()}",
             "--mount", f"type=bind,source={self.directory},target=/data",
             SYNAPSE_IMAGE, "run",
@@ -137,3 +169,36 @@ class LiveAccounts(unittest.TestCase):
         stack.cli("reactivate", username, "--password-file", str(initial), "--yes")
         self.assertEqual(stack.login(username, initial.read_text())["status"], 200)
         stack.cli("info", "missing", expected=4)
+
+    def test_sqlite_report_and_online_backup(self):
+        stack = Stack(self)
+        stack.start()
+        report = stack.cli("report", "SELECT name, admin FROM users WHERE admin = 1", authentication=False)
+        self.assertEqual(report["rows"], [[f"@{ADMIN}:{DOMAIN}", 1]])
+        destination = stack.directory / "archives"
+        result = stack.cli("backup", "--directory", str(destination), authentication=False)
+        self.assertTrue(result["verified"])
+        with sqlite3.connect(Path(result["backup"])) as restored:
+            self.assertEqual(restored.execute("SELECT name FROM users").fetchall(), [(f"@{ADMIN}:{DOMAIN}",)])
+        self.assertEqual(stack.http("GET", "/_matrix/client/versions")["status"], 200)
+
+    def test_postgres_read_role_and_actual_archive_restore(self):
+        stack = Stack(self)
+        stack.start(postgres=True)
+        password = stack.private("read-password", REPORT_PASS)
+        pg_password = stack.private("pg-password", PG_PASS)
+        stack.psql("synapse", f"CREATE ROLE matrix_report LOGIN PASSWORD '{REPORT_PASS}'")
+        stack.psql("synapse", "GRANT SELECT (name, admin, deactivated, creation_ts, user_type) ON users TO matrix_report")
+        query = "SELECT name FROM users WHERE admin = 1"
+        result = stack.cli("report", query, "--db-read-user", "matrix_report", "--db-password-file", str(password), authentication=False)
+        self.assertEqual(result["rows"], [[f"@{ADMIN}:{DOMAIN}"]])
+        stack.cli("report", query, "--db-read-user", "postgres", authentication=False, expected=2)
+        archive = stack.cli(
+            "backup", "--directory", str(stack.directory / "archives"), "--pg-container", stack.pg,
+            "--db-password-file", str(pg_password), authentication=False,
+        )
+        self.assertTrue(archive["verified"])
+        stack.psql("postgres", "CREATE DATABASE matrix_restore")
+        docker("exec", "-i", stack.pg, "pg_restore", "--exit-on-error", "--no-owner", "--no-acl",
+               "-U", "postgres", "--dbname=matrix_restore", data=Path(archive["backup"]).read_bytes())
+        self.assertEqual(stack.psql("matrix_restore", "SELECT name FROM users").decode(), f"@{ADMIN}:{DOMAIN}")
