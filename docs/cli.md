@@ -1,0 +1,98 @@
+# CLI guide
+
+[Back to the README](../README.md) · [Database guide](database.md)
+
+## Choose a server
+
+Start with `target` to see the Docker context, Synapse container, server name, configuration, and URL. Add `--database` to see the database target.
+
+```bash
+./matrix_user_manager.sh --container synapse target --database
+```
+
+The tool auto-selects a container when exactly one running container uses an image named `synapse` or `matrix-synapse`. It reads configuration paths from the container's command, then its Synapse environment variables, with `/data/homeserver.yaml` as the default. By default, account requests use a compatible loopback listener inside that container.
+
+Put global options before the command.
+
+| Option | Use |
+| --- | --- |
+| `--container NAME` | Select a running Synapse container by name or ID. |
+| `--docker-context NAME` | Select the Docker context. |
+| `--config PATH` | Use an absolute YAML path or config directory inside the container. Repeat for multiple paths. |
+| `--server-url URL` | Use a host-reachable HTTPS endpoint with a trusted certificate or a numeric loopback URL such as `http://127.0.0.1:8008`. |
+| `--sqlite-path PATH` | Select the active SQLite file using its absolute path inside the container. |
+| `--token-file PATH` | Read a Synapse administrator token from a private file. |
+| `--audit-log PATH` | Append operation receipts to a private JSON Lines file. |
+| `--json` | Write one JSON result to stdout for a named command. |
+
+`menu` is the default command and requires a terminal. It accepts `--ui auto`, `--ui text`, and `--ui whiptail`. Set `--ui text` to use the plain prompt on any terminal.
+
+## Account commands
+
+Enter a local name such as `alice` or a full ID such as `@alice:example.org`. The ID and administrator token must belong to the selected server.
+
+| Command | What it does |
+| --- | --- |
+| `list` | Page through accounts. Use `--search`, `--state`, `--limit`, or `--cursor`. |
+| `info USER` | Show the profile, devices, and current room membership. |
+| `create USER` | Register a new account. Use `--admin` to grant administrator access. |
+| `reset-password USER` | Set a new password and sign out existing devices. |
+| `lock USER` / `unlock USER` | Toggle the account lock. |
+| `suspend USER` / `unsuspend USER` | Toggle limits on activities such as sending messages and joining rooms. |
+| `deactivate USER` | Clear the password, revoke sessions, remove devices, and queue room departures. |
+| `reactivate USER` | Restore account access. Supply a new password for local login. |
+
+Account changes ask for confirmation, with No as the default. Use `--yes` after confirming the target in your script. Use another administrator to reset, lock, suspend, or deactivate the account that owns your current token.
+
+### Find and page through users
+
+```bash
+./matrix_user_manager.sh --container synapse --json list \
+  --search alice --state all --limit 25
+```
+
+`--state` accepts `all`, `active`, `deactivated`, and `locked`. The default page size is 25 with a range of 1–100. Copy `next_token` from the response into `--cursor` on the next request. The status filter applies within each server page, so continue if a page is empty and still has a cursor. `server_total` is the count returned by Synapse before any per-page filtering in this tool.
+
+### Register and reactivate accounts
+
+Set `registration_shared_secret` or `registration_shared_secret_path` on Synapse before using `create`. The registration endpoint rejects duplicate names. [Synapse shared-secret registration](https://element-hq.github.io/synapse/latest/admin_api/register_api.html)
+
+Use `reactivate --external-auth` for an account whose login comes from a configured external provider. After reactivation, start fresh sessions and restore any needed room access separately. For a server integrated with Matrix Authentication Service, use its admin tools for account changes. [Synapse account operations](https://element-hq.github.io/synapse/latest/admin_api/user_admin_api.html)
+
+## Run from a script
+
+Keep tokens and passwords in owner-only files with mode `0600` on Linux. For interactive use, the tool prompts for secrets with input hidden. For a script, supply `--token-file` and `--password-file` where a new password is needed.
+
+```bash
+./matrix_user_manager.sh --container synapse \
+  --token-file /secure/admin.token --audit-log /secure/manager.jsonl --json \
+  reset-password alice --password-file /secure/new-password --yes
+```
+
+`target`, `report`, and `backup` can run directly with Docker access and any database credentials needed for the command. The menu still starts with administrator authentication.
+
+The optional audit log records the operation, target, time, and outcome. Account receipts also identify the operator and target user. Passwords, tokens, and raw SQL stay out of these receipts. Restrict access to this file since it contains account identifiers.
+
+### Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Success. |
+| `1` | Operation or connection failed. Check account state before retrying an interrupted change. |
+| `2` | Invalid arguments, configuration, or account state. |
+| `3` | Cancelled or interrupted. |
+| `4` | Account or endpoint unavailable. |
+| `5` | Account already exists. |
+| `6` | Access denied or token belongs to another server. |
+| `7` | Synapse accepted the change but readback or the audit receipt could not be completed. Check the result before retrying. |
+
+## Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| Synapse container is ambiguous | Run `docker ps` in the chosen context and pass `--container`. |
+| Config file is missing | Pass the running server's absolute `--config` path or directory. |
+| No loopback listener was found | Pass a trusted host-reachable HTTPS address with `--server-url`, or use the published numeric loopback address. |
+| Token is rejected | Confirm it belongs to a Synapse administrator on the server shown by `target`. |
+| Reactivation is waiting on a new SQLite server | Let Synapse finish building its profile index, then retry. Pass `--sqlite-path` for a relative database path in the config. |
+| Reports or backups cannot connect | Run `target --database` and check the role, path, or client host. See the [database guide](database.md). |

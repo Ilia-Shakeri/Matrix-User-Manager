@@ -1,0 +1,92 @@
+# Database guide
+
+[Back to the README](../README.md) · [CLI guide](cli.md)
+
+Start by checking which database the tool will use.
+
+```bash
+./matrix_user_manager.sh --container synapse target --database
+```
+
+Reports and backups support a single SQLite or PostgreSQL database configured in Synapse. For SQLite, pass `--sqlite-path` before the command if the config uses a relative path. For PostgreSQL, use direct connection settings or the standard `PGHOST`, `PGPORT`, `PGDATABASE`, and `PGUSER` variables in the Synapse container.
+
+## Read-only reports
+
+```bash
+./matrix_user_manager.sh --container synapse --json report \
+  "SELECT name, admin FROM users WHERE deactivated = 0 ORDER BY name LIMIT 25"
+```
+
+`report` accepts a single `SELECT` from `users`. You can select `name`, `admin`, `deactivated`, `creation_ts`, and `user_type`. Use `*` to select all five fields. `creation_ts` is a Unix timestamp in seconds.
+
+Use simple comparisons in `WHERE`, join them with `AND`, or use `LIKE` on text fields. Quote text with single quotes and double any single quote inside a value. The query accepts one `ORDER BY` column. The default `LIMIT` is 100 and the maximum is 500.
+
+The JSON response includes the columns in query order, rows as arrays, and a `truncated` flag. For example, a single matching account looks like this.
+
+```json
+{
+  "columns": ["name", "admin"],
+  "rows": [["@alice:example.org", 0]],
+  "truncated": false
+}
+```
+
+### PostgreSQL read role
+
+Create a dedicated login role for reports and connect to the Synapse database before granting column access. In this example the database is named `synapse`.
+
+```sql
+CREATE ROLE matrix_report LOGIN;
+\password matrix_report
+GRANT CONNECT ON DATABASE synapse TO matrix_report;
+GRANT USAGE ON SCHEMA public TO matrix_report;
+GRANT SELECT (name, admin, deactivated, creation_ts, user_type)
+ON TABLE public.users TO matrix_report;
+```
+
+```bash
+./matrix_user_manager.sh --container synapse report \
+  "SELECT name, admin FROM users LIMIT 25" \
+  --db-read-user matrix_report --db-password-file /secure/report.password
+```
+
+Keep the password file private with mode `0600`. Use `--db-no-password` for a role and connection already configured for peer or certificate authentication. SQLite reports open the existing database in read-only mode.
+
+## Make a backup
+
+For SQLite, run the backup from the host that can access the Synapse container.
+
+```bash
+./matrix_user_manager.sh --container synapse --json backup \
+  --directory /secure/backups
+```
+
+For PostgreSQL, use `pg_dump` and `pg_restore` installed on the host or in an explicit client container.
+
+```bash
+./matrix_user_manager.sh --container synapse --json backup \
+  --directory /secure/backups --pg-container postgres-client \
+  --db-user synapse_backup --db-password-file /secure/backup.password
+```
+
+The PostgreSQL client must reach the database address shown by `target --database` and have access to any configured TLS certificate files. The backup role needs read access to the objects included in the dump. Omit `--pg-container` to use host tools.
+
+SQLite uses its online backup API and runs an integrity check on the copy. PostgreSQL streams a compressed custom-format archive and reads it back through `pg_restore`. The tool gives the file its final name only after the check passes. The JSON result has the archive path, size in bytes, database type, and verification state.
+
+The default destination is `~/.local/state/matrix-user-manager/backups`. Use a directory that other users cannot write to. The default timeout is 300 seconds per backup or verification step. Set `--timeout` from 5 to 3600 seconds to adjust it.
+
+## Test a restore
+
+For SQLite, copy the archive and point a disposable Synapse instance at the copy. Compare a few expected accounts and test a login with the matching Synapse configuration.
+
+For PostgreSQL, restore into a fresh database on an isolated test server. This example assumes that server listens on localhost port 55432.
+
+```bash
+createdb --host=127.0.0.1 --port=55432 --username=postgres \
+  --template=template0 --locale=C --encoding=UTF8 matrix_restore_sandbox &&
+pg_restore --host=127.0.0.1 --port=55432 --username=postgres \
+  --exit-on-error --no-owner --no-acl --dbname=matrix_restore_sandbox \
+  /secure/backups/synapse-postgres-example.dump
+```
+
+Check expected records in the restored database. For a full recovery drill, start an isolated Synapse instance with the restored data and matching configuration. Keep a separate copy of the media store, Synapse settings, and signing keys as part of your recovery plan.
