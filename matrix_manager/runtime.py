@@ -1,5 +1,7 @@
 """Small worker run with Synapse's Python interpreter inside its container."""
 
+import hashlib
+import hmac
 import http.client
 import ipaddress
 import json
@@ -154,6 +156,23 @@ def registration_secret(config):
     return secret
 
 
+def register_account(config, request):
+    url = request["url"]
+    path = "/_synapse/admin/v1/register"
+    nonce = synapse_request(url, "GET", path)
+    if nonce["status"] != 200:
+        return nonce
+    value = nonce["body"].get("nonce")
+    if not isinstance(value, str) or not value:
+        raise ManagerError("Synapse did not issue a registration nonce.")
+    localpart, password, admin = request["localpart"], request["password"], request["admin"]
+    fields = (value, localpart, password, "admin" if admin else "notadmin")
+    digest = hmac.new(registration_secret(config).encode(), "\x00".join(fields).encode(), hashlib.sha1).hexdigest()
+    return synapse_request(url, "POST", path, body={
+        "nonce": value, "username": localpart, "password": password, "admin": admin, "mac": digest,
+    })
+
+
 def database_settings(config, sqlite_path=None):
     if config.get("databases"):
         raise ManagerError("Database operations require a single configured Synapse database.", 2)
@@ -205,15 +224,15 @@ def wait_for_sqlite_profile_index(config, sqlite_path=None, timeout=30):
         return
     filename = sqlite_path or (database.get("args") or {}).get("database")
     if not filename or not Path(filename).is_absolute():
-        return
+        raise ManagerError("Use --sqlite-path to check the active SQLite database before reactivation.", 2)
     try:
         connection = sqlite_readonly(filename)
     except sqlite3.Error:
-        return
+        raise ManagerError("Cannot verify the SQLite database before reactivation.", 2) from None
     try:
         profile_columns = connection.execute("SELECT name FROM pragma_table_info('profiles')").fetchall()
         if ("full_user_id",) not in profile_columns:
-            return
+            raise ManagerError("The SQLite profiles table is not ready for reactivation.", 2)
         deadline = time.monotonic() + timeout
         while True:
             index = connection.execute(
@@ -295,15 +314,19 @@ def postgres_report(settings, report, user, password):
 
 def dispatch(request):
     action = request["action"]
-    if action == "http":
-        return synapse_request(**request["request"])
     config = load_config(request["config"])
-    if request.get("expected_server") is not None and config.get("server_name") != request["expected_server"]:
-        raise ManagerError("The selected Synapse server changed. Resolve the target again.", 2)
+    stamp = hashlib.sha256(json.dumps(config, sort_keys=True, default=str).encode()).hexdigest()
+    if request.get("expected_stamp") is not None and stamp != request["expected_stamp"]:
+        raise ManagerError("The selected Synapse configuration changed. Resolve the target again.", 2)
     if action == "summary":
-        return config_summary(config)
-    if action == "registration_secret":
-        return registration_secret(config)
+        return {**config_summary(config), "config_stamp": stamp}
+    if action in {"http", "register"}:
+        url = request["request"]["url"] if action == "http" else request["url"]
+        if url != listener_url(config):
+            raise ManagerError("The selected listener does not match the Synapse configuration.", 2)
+        if action == "http":
+            return synapse_request(**request["request"])
+        return register_account(config, request)
     if action == "reactivation_readiness":
         return wait_for_sqlite_profile_index(config, request.get("sqlite_path"))
     settings = database_settings(config, request.get("sqlite_path"))

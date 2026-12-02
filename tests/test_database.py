@@ -97,6 +97,12 @@ class BackupTests(unittest.TestCase):
 
 
 class ReactivationReadinessTests(unittest.TestCase):
+    def test_missing_database_does_not_count_as_ready(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "missing.sqlite3")
+            with self.assertRaisesRegex(ManagerError, "Cannot verify"):
+                wait_for_sqlite_profile_index({"database": {"name": "sqlite3", "args": {"database": path}}})
+
     def test_requires_full_unique_index_before_reactivation(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "database.sqlite3"

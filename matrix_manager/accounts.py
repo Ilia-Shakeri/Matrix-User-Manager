@@ -1,7 +1,5 @@
 """Use the Synapse admin endpoints for all account changes."""
 
-import hashlib
-import hmac
 import re
 from urllib.parse import quote, urlencode
 
@@ -9,7 +7,6 @@ from .runtime import ManagerError, synapse_request, validate_url
 
 
 USER_API = "/_synapse/admin/v2/users"
-REGISTER_API = "/_synapse/admin/v1/register"
 CREATABLE = re.compile(r"[a-z0-9._=/+-]+")
 LEGACY_LOCALPART = re.compile(r"[\x21-\x39\x3b-\x7e]+")
 BEARER = re.compile(r"[a-zA-Z0-9._~+/-]+=*")
@@ -62,7 +59,7 @@ class Accounts:
             "token": self.token if authenticated else None, "body": body,
         }
         if self.in_container:
-            response = self.target.docker.worker(self.target.container_id, {"action": "http", "request": request})
+            response = self.target.worker("http", request=request)
         else:
             response = synapse_request(**request)
         status, result = response["status"], response["body"]
@@ -83,6 +80,18 @@ class Accounts:
             if result.get("admin") is not True:
                 raise ManagerError("The token belongs to a non-administrator account.", 6)
         self.actor = user
+
+    def require_mutation_target(self):
+        if not self.in_container:
+            raise ManagerError("--server-url supports read operations. Use the selected container's listener for account changes.", 2)
+        if getattr(self.target, "shared_network", False):
+            raise ManagerError("Account changes require a Synapse container with its own network namespace.", 2)
+
+    def verify_active_admin(self):
+        self.verify_admin()
+        profile = self._profile(self.actor)
+        if any(profile.get(key) for key in ("deactivated", "locked", "suspended")):
+            raise ManagerError("Use an active, unrestricted administrator for account changes.", 6)
 
     def user_id(self, entered, *, create=False):
         value = entered.strip().removeprefix("@")
@@ -164,18 +173,14 @@ class Accounts:
             raise ManagerError("This server uses external authentication for passwords.", 2)
 
     def create(self, entered, password, admin=False):
+        self.require_mutation_target()
         self.require_local_passwords()
         user_id = self.user_id(entered, create=True)
         localpart = user_id[1:].partition(":")[0]
-        secret = self.target.worker("registration_secret")
-        nonce = self.call("GET", REGISTER_API, authenticated=False).get("nonce")
-        if not isinstance(nonce, str) or not nonce:
-            raise ManagerError("Synapse did not issue a registration nonce.")
-        fields = (nonce, localpart, password, "admin" if admin else "notadmin")
-        digest = hmac.new(secret.encode(), "\x00".join(fields).encode(), hashlib.sha1).hexdigest()
-        result = self.call("POST", REGISTER_API, authenticated=False, body={
-            "nonce": nonce, "username": localpart, "password": password, "admin": admin, "mac": digest,
-        })
+        response = self.target.worker("register", url=self.url, localpart=localpart, password=password, admin=admin)
+        status, result = response["status"], response["body"]
+        if not 200 <= status < 300:
+            raise APIError(status, result.get("errcode"), "POST")
         if result.get("user_id") != user_id:
             raise ManagerError("Registration returned an unexpected identity. Check the target account.", 7)
         if self.actor:
@@ -183,6 +188,7 @@ class Accounts:
         return {"action": "create", "user_id": user_id, "admin": admin}
 
     def change(self, action, entered, *, password=None, external_auth=False):
+        self.require_mutation_target()
         user_id = self.user_id(entered)
         if user_id == self.actor and action in {"deactivate", "lock", "suspend", "reset-password"}:
             raise ManagerError("Use another administrator for that operation on your own account.", 2)

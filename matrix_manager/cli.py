@@ -25,14 +25,19 @@ CHANGES = {
 }
 
 
+class CommandParser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, allow_abbrev=False, **kwargs)
+
+
 def parser():
-    root = argparse.ArgumentParser(description="Manage local accounts on a Docker-hosted Synapse server.")
+    root = CommandParser(description="Manage local accounts on a Docker-hosted Synapse server.")
     root.add_argument("--version", action="version", version=__version__)
     root.add_argument("--docker-context")
     root.add_argument("--container", help="Synapse container name or ID")
     root.add_argument("--config", action="append", help="Absolute Synapse config path or directory, repeatable")
     root.add_argument("--sqlite-path", help="Override the absolute path of the active SQLite database")
-    root.add_argument("--server-url", help="HTTPS or numeric loopback URL accessible from this host")
+    root.add_argument("--server-url", help="Read-only HTTPS or numeric loopback endpoint accessible from this host")
     root.add_argument("--token-file", help="Private file holding a Synapse administrator token")
     root.add_argument("--audit-log", help="Append operation outcomes to a private JSON lines file")
     root.add_argument("--json", action="store_true", help="Print command results as JSON")
@@ -73,6 +78,7 @@ def parser():
 
 
 def apply_change(client, audit, action, user, *, yes=False, admin=False, password_file=None, external_auth=False):
+    client.require_mutation_target()
     user_id = client.user_id(user, create=action == "create")
     if external_auth and password_file:
         raise ManagerError("Choose either an external login or a password file.", 2)
@@ -83,10 +89,12 @@ def apply_change(client, audit, action, user, *, yes=False, admin=False, passwor
     password = None
     if action in ("create", "reset-password", "reactivate") and not external_auth:
         password = secret("New password", password_file, repeat=True)
-    with audit.track(action, client.target.label, actor=client.actor, user=user_id):
-        if action == "create":
-            return client.create(user_id, password, admin)
-        return client.change(action, user_id, password=password, external_auth=external_auth)
+    with client.target.mutation_lock():
+        client.verify_active_admin()
+        with audit.track(action, client.target.label, actor=client.actor, user=user_id):
+            if action == "create":
+                return client.create(user_id, password, admin)
+            return client.change(action, user_id, password=password, external_auth=external_auth)
 
 
 def database_command(target, audit, command, args, *, db=None, actor=None):

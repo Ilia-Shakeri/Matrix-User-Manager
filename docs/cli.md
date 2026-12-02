@@ -19,7 +19,7 @@ Put global options before the command.
 | `--container NAME` | Select a running Synapse container by name or ID. |
 | `--docker-context NAME` | Select the Docker context. |
 | `--config PATH` | Use an absolute YAML path or config directory inside the container. Repeat for multiple paths. |
-| `--server-url URL` | Use a host-reachable HTTPS endpoint with a trusted certificate or a numeric loopback URL such as `http://127.0.0.1:8008`. |
+| `--server-url URL` | Read through a host-reachable HTTPS endpoint or a numeric loopback URL such as `http://127.0.0.1:8008`. |
 | `--sqlite-path PATH` | Select the active SQLite file using its absolute path inside the container. |
 | `--token-file PATH` | Read a Synapse administrator token from a private file. |
 | `--audit-log PATH` | Append operation receipts to a private JSON Lines file. |
@@ -43,6 +43,8 @@ Enter a local name such as `alice` or a full ID such as `@alice:example.org`. Th
 | `reactivate USER` | Restore account access. Supply a new password for local login. |
 
 Account changes ask for confirmation, with No as the default. Use `--yes` after confirming the target in your script. Use another administrator to reset, lock, suspend, or deactivate the account that owns your current token.
+
+Account changes use the configured loopback listener inside a Synapse container with its own network namespace. The tool checks the configuration again before calling Synapse. Manager instances sharing that container serialize their account changes and recheck the acting administrator while holding the lock. Coordinate changes sent through other tools with the same operator procedure.
 
 ### Find and page through users
 
@@ -92,7 +94,7 @@ The optional audit log records the operation, target, time, and outcome. Account
 | --- | --- |
 | Synapse container is ambiguous | Run `docker ps` in the chosen context and pass `--container`. |
 | Config file is missing | Pass the running server's absolute `--config` path or directory. |
-| No loopback listener was found | Pass a trusted host-reachable HTTPS address with `--server-url`, or use the published numeric loopback address. |
+| No loopback listener was found | Configure a client listener inside the Synapse container for account changes. For reads, pass an explicit `--server-url`. |
 | Token is rejected | Confirm it belongs to a Synapse administrator on the server shown by `target`. |
 | Reactivation is waiting on a new SQLite server | Let Synapse finish building its profile index, then retry. Pass `--sqlite-path` for a relative database path in the config. |
 | Reports or backups cannot connect | Run `target --database` and check the role, path, or client host. See the [database guide](database.md). |

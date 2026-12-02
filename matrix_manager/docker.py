@@ -1,16 +1,39 @@
 """Resolve the Docker target and send requests over standard input."""
 
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 import json
 from pathlib import Path, PurePosixPath
 import re
+import queue
 import subprocess
+import threading
 
 from .runtime import ManagerError
 
 
 WORKER = Path(__file__).with_name("runtime.py")
 CONTAINER_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
+MUTATION_LOCK = """
+import fcntl, os, stat, sys, tempfile, time
+path = os.path.join(tempfile.gettempdir(), 'matrix-manager-mutation.lock')
+fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+info = os.fstat(fd)
+if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+    sys.exit(1)
+deadline = time.monotonic() + 10
+while True:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.monotonic() >= deadline:
+            print('busy', flush=True)
+            sys.exit(0)
+        time.sleep(0.1)
+print('ready', flush=True)
+sys.stdin.buffer.read(1)
+"""
 
 
 class Docker:
@@ -74,6 +97,39 @@ class Docker:
             payload=json.dumps(request).encode(), output=output, timeout=timeout,
         )
 
+    @contextmanager
+    def mutation_lock(self, container_id):
+        try:
+            process = subprocess.Popen(
+                self.command + ["exec", "-i", container_id, "python3", "-c", MUTATION_LOCK],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            raise ManagerError("Could not start the account operation lock.") from None
+        response = queue.Queue(maxsize=1)
+        reader = threading.Thread(target=lambda: response.put(process.stdout.readline()), daemon=True)
+        reader.start()
+        try:
+            try:
+                status = response.get(timeout=15).strip()
+            except queue.Empty:
+                raise ManagerError("The account operation lock timed out.", 2) from None
+            if status == b"busy":
+                raise ManagerError("Another account operation is in progress. Try again after it completes.", 2)
+            if status != b"ready":
+                raise ManagerError("Could not acquire the account operation lock.")
+            yield
+        finally:
+            with suppress(OSError):
+                process.stdin.close()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            reader.join(timeout=1)
+            process.stdout.close()
+
 
 def config_paths(container, overrides):
     if overrides:
@@ -104,6 +160,8 @@ class Target:
     container: str
     configs: list
     metadata: dict
+    config_stamp: str
+    shared_network: bool
 
     @classmethod
     def resolve(cls, docker, container_name=None, configs=None):
@@ -111,13 +169,20 @@ class Target:
         selected = docker.synapse(container_name)
         paths = config_paths(selected, configs)
         metadata = docker.worker(selected["Id"], {"action": "summary", "config": paths})
-        return cls(docker, context, selected["Id"], selected["Name"].lstrip("/"), paths, metadata)
+        config_stamp = metadata.pop("config_stamp")
+        network = (selected.get("HostConfig") or {}).get("NetworkMode", "")
+        shared_network = network == "host" or network.startswith("container:")
+        return cls(docker, context, selected["Id"], selected["Name"].lstrip("/"), paths,
+                   metadata, config_stamp, shared_network)
 
     def worker_request(self, action, **data):
-        return {"action": action, "config": self.configs, "expected_server": self.metadata["server_name"], **data}
+        return {"action": action, "config": self.configs, "expected_stamp": self.config_stamp, **data}
 
     def worker(self, action, **data):
         return self.docker.worker(self.container_id, self.worker_request(action, **data))
+
+    def mutation_lock(self):
+        return self.docker.mutation_lock(self.container_id)
 
     @property
     def label(self):

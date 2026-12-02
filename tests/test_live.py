@@ -11,12 +11,12 @@ import subprocess
 import sys
 import tempfile
 import time
-from types import SimpleNamespace
 import unittest
 from urllib.parse import quote
 import uuid
 
 from matrix_manager.accounts import Accounts
+from matrix_manager.docker import Docker, Target
 from matrix_manager.runtime import ManagerError, synapse_request
 
 
@@ -107,12 +107,7 @@ class Stack:
         else:
             logs = docker("logs", self.container, check=False)
             raise RuntimeError(f"Synapse did not start: {logs.decode(errors='replace')[-3500:]}")
-        local = SimpleNamespace(
-            metadata={"server_name": DOMAIN, "mas": False, "local_passwords": True,
-                      "listener_url": None},
-            worker=lambda action: SHARED,
-        )
-        Accounts(local, None, self.url).create(ADMIN, ADMIN_PASS, True)
+        Accounts(Target.resolve(Docker(), self.container), None).create(ADMIN, ADMIN_PASS, True)
         self.token_file = self.private("token", self.login(ADMIN, ADMIN_PASS)["body"]["access_token"])
 
     def private(self, name, contents):
@@ -250,6 +245,18 @@ class LiveAccounts(unittest.TestCase):
             status, output = stack.terminal("whiptail")
             self.assertEqual(status, 0)
             self.assertIn(b"<Cancel>", output)
+
+    def test_account_mutations_share_one_container_lock(self):
+        stack = Stack(self)
+        stack.start()
+        first = Target.resolve(Docker(), stack.container)
+        second = Target.resolve(Docker(), stack.container)
+        with first.mutation_lock():
+            with self.assertRaisesRegex(ManagerError, "Another account operation"):
+                with second.mutation_lock():
+                    self.fail("Another operation acquired the lock")
+        with second.mutation_lock():
+            pass
 
     def test_sqlite_report_and_online_backup(self):
         stack = Stack(self)
