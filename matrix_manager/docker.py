@@ -2,18 +2,39 @@
 
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from functools import lru_cache
+from io import BytesIO
 import json
 from pathlib import Path, PurePosixPath
-import re
 import queue
+import re
 import subprocess
 import sys
 import threading
+from zipfile import ZipFile
 
-from .runtime import ManagerError
+from .transport import ManagerError
 
 
-WORKER = Path(__file__).with_name("runtime.py")
+WORKER_MODULES = ("__init__.py", "configuration.py", "database.py", "runtime.py", "transport.py")
+WORKER_BOOTSTRAP = """
+from pathlib import Path
+import runpy
+import sys
+import tempfile
+
+size = int(sys.stdin.buffer.readline(12))
+if not 0 < size <= 262144:
+    sys.exit(1)
+archive = sys.stdin.buffer.read(size)
+if len(archive) != size:
+    sys.exit(1)
+with tempfile.TemporaryDirectory(prefix="matrix-manager-worker-") as directory:
+    package = Path(directory) / "worker.zip"
+    package.write_bytes(archive)
+    sys.path.insert(0, str(package))
+    runpy.run_module("matrix_manager.runtime", run_name="__main__")
+"""
 CONTAINER_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
 MUTATION_LOCK = """
 import fcntl, os, stat, sys, tempfile, time
@@ -63,11 +84,27 @@ def process_error(operation, returncode, output):
     return ManagerError(f"{operation} failed (exit {returncode}). Check target and configuration.")
 
 
+@lru_cache(maxsize=1)
+def worker_package():
+    buffer = BytesIO()
+    with ZipFile(buffer, "w") as archive:
+        for name in WORKER_MODULES:
+            path = Path(__file__).with_name(name)
+            archive.writestr("matrix_manager/" + name, path.read_bytes())
+    package = buffer.getvalue()
+    return str(len(package)).encode() + b"\n" + package
+
+
+def worker_payload(request):
+    return worker_package() + json.dumps(request).encode()
+
+
 def host_read(request):
-    payload = json.dumps({"action": "host_http", "request": request}).encode()
+    payload = worker_payload({"action": "host_http", "request": request})
     try:
         completed = subprocess.run(
-            [sys.executable, str(WORKER)], input=payload, capture_output=True, timeout=40, check=False,
+            [sys.executable, "-I", "-c", WORKER_BOOTSTRAP],
+            input=payload, capture_output=True, timeout=40, check=False,
         )
     except subprocess.TimeoutExpired:
         raise ManagerError("The Synapse read reached its time limit.", kind="timeout") from None
@@ -120,15 +157,15 @@ class Docker:
 
     def worker(self, container_id, request, timeout=40):
         output = self.run(
-            ["exec", "-i", container_id, "python3", "-c", WORKER.read_text(encoding="utf-8")],
-            payload=json.dumps(request).encode(), timeout=timeout,
+            ["exec", "-i", container_id, "python3", "-I", "-c", WORKER_BOOTSTRAP],
+            payload=worker_payload(request), timeout=timeout,
         )
         return decode_worker_reply(output)
 
     def stream_worker(self, container_id, request, output, timeout):
         self.run(
-            ["exec", "-i", container_id, "python3", "-c", WORKER.read_text(encoding="utf-8")],
-            payload=json.dumps(request).encode(), output=output, timeout=timeout,
+            ["exec", "-i", container_id, "python3", "-I", "-c", WORKER_BOOTSTRAP],
+            payload=worker_payload(request), output=output, timeout=timeout,
         )
 
     @contextmanager

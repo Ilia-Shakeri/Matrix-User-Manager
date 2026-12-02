@@ -11,8 +11,8 @@ from unittest.mock import Mock, patch
 
 from matrix_manager.backups import backup
 from matrix_manager.docker import decode_worker_reply, process_error
-from matrix_manager.runtime import ManagerError
-import matrix_manager.runtime as worker
+from matrix_manager.transport import ManagerError
+import matrix_manager.database as worker
 
 
 class ResilienceTests(unittest.TestCase):

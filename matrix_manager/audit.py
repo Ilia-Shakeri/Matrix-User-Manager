@@ -8,7 +8,7 @@ import stat
 import sys
 import uuid
 
-from .runtime import ManagerError
+from .transport import ManagerError
 
 
 class AuditLog:

@@ -5,7 +5,7 @@ import time
 from urllib.parse import quote, urlencode
 
 from .docker import host_read
-from .runtime import ManagerError, validate_url
+from .transport import ManagerError, validate_url
 
 
 USER_API = "/_synapse/admin/v2/users"

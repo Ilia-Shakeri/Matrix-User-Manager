@@ -12,7 +12,7 @@ import sys
 import tempfile
 import warnings
 
-from .runtime import ManagerError
+from .transport import ManagerError
 
 
 def private_text(path):

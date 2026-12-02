@@ -63,6 +63,8 @@ Set `registration_shared_secret` or `registration_shared_secret_path` on Synapse
 
 Use `reactivate --external-auth` for an account whose login comes from a configured external provider. After reactivation, start fresh sessions and restore any needed room access separately. For a server integrated with Matrix Authentication Service, use its admin tools for account changes. [Synapse account operations](https://element-hq.github.io/synapse/latest/admin_api/user_admin_api.html)
 
+The integration tests use Synapse's JWT login to verify that an external account can sign in again after reactivation. Other supported external providers still need a login check in the target deployment.
+
 ## Run from a script
 
 Keep tokens and passwords in owner-only files with mode `0600` on Linux. For interactive use, the tool prompts for secrets with input hidden. For a script, supply `--token-file` and `--password-file` where a new password is needed.

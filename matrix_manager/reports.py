@@ -2,7 +2,7 @@
 
 import re
 
-from .runtime import ManagerError
+from .transport import ManagerError
 
 
 COLUMNS = ("name", "admin", "deactivated", "creation_ts", "user_type")

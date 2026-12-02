@@ -1,7 +1,9 @@
 """Disposable integration tests run only when MATRIX_MANAGER_LIVE=1."""
 
+import base64
 from contextlib import suppress
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -18,7 +20,7 @@ import uuid
 
 from matrix_manager.accounts import Accounts
 from matrix_manager.docker import Docker, Target
-from matrix_manager.runtime import ManagerError, synapse_request
+from matrix_manager.transport import ManagerError, synapse_request
 
 
 SYNAPSE_IMAGE = os.getenv("MATRIX_MANAGER_SYNAPSE_IMAGE", "matrixdotorg/synapse:v1.166.0")
@@ -30,6 +32,7 @@ ADMIN_PASS = "synthetic-admin-fixture"
 SHARED = "synthetic-registration-fixture"
 PG_PASS = r"synthetic:postgres\fixture"
 REPORT_PASS = "synthetic-report-fixture"
+JWT_SECRET = "matrix-manager-disposable-synapse-jwt-test"
 
 
 def docker(*args, check=True, data=None):
@@ -72,7 +75,7 @@ class Stack:
     def psql(self, database, sql):
         return docker("exec", self.pg, "psql", "-XAt", "--set", "ON_ERROR_STOP=1", "-U", "postgres", "-d", database, "-c", sql)
 
-    def start(self, postgres=False, restore_from=None):
+    def start(self, postgres=False, restore_from=None, jwt=False):
         config = {
             "server_name": DOMAIN, "report_stats": False, "public_baseurl": "http://127.0.0.1:8008/",
             "pid_file": "/data/homeserver.pid", "media_store_path": "/data/media_store",
@@ -81,6 +84,8 @@ class Stack:
             "listeners": [{"port": 8008, "type": "http", "tls": False, "resources": [{"names": ["client"]}]}],
             "database": {"name": "sqlite3", "args": {"database": "/data/homeserver.db"}},
         }
+        if jwt:
+            config["jwt_config"] = {"enabled": True, "secret": JWT_SECRET, "algorithm": "HS256"}
         network = []
         if postgres:
             self.start_postgres()
@@ -133,14 +138,29 @@ class Stack:
             "password": password,
         })
 
+    def jwt_login(self, user):
+        def encode(value):
+            return base64.urlsafe_b64encode(value).rstrip(b"=")
+
+        header = encode(b'{"alg":"HS256","typ":"JWT"}')
+        now = int(time.time())
+        claims = encode(json.dumps({"sub": user, "iat": now, "exp": now + 60}).encode())
+        message = b".".join((header, claims))
+        signature = encode(hmac.digest(JWT_SECRET.encode(), message, "sha256"))
+        return self.http("POST", "/_matrix/client/v3/login", {
+            "type": "org.matrix.login.jwt", "token": b".".join((message, signature)).decode(),
+        })
+
     def options(self, authentication=True):
         options = ["--token-file", str(self.token_file)] if authentication else []
         return ["--container", self.container, *options]
 
-    def cli(self, *args, expected=0, authentication=True, audit=None):
+    def cli(self, *args, expected=0, authentication=True, audit=None, endpoint=None):
         options = self.options(authentication)
         if audit:
             options += ["--audit-log", str(audit)]
+        if endpoint:
+            options += ["--server-url", endpoint]
         result = subprocess.run(
             [sys.executable, "-m", "matrix_manager", "--json", *options, *args],
             capture_output=True, text=True, timeout=60, check=False,
@@ -201,6 +221,20 @@ class LiveAccounts(unittest.TestCase):
 
     def test_account_lifecycle_on_postgres(self):
         self.account_lifecycle(postgres=True)
+
+    def test_external_login_reactivation_and_explicit_read_endpoint(self):
+        stack = Stack(self)
+        stack.start(jwt=True)
+        username = "external-member"
+        initial = stack.jwt_login(username)
+        self.assertEqual(initial["status"], 200)
+        self.assertFalse(stack.cli("info", username, endpoint=stack.url)["account"]["deactivated"])
+        stack.cli("deactivate", username, "--yes", endpoint=stack.url, expected=2)
+        stack.cli("deactivate", username, "--yes")
+        self.assertTrue(stack.cli("info", username)["account"]["deactivated"])
+        self.assertNotEqual(stack.jwt_login(username)["status"], 200)
+        stack.cli("reactivate", username, "--external-auth", "--yes")
+        self.assertEqual(stack.jwt_login(username)["status"], 200)
 
     def account_lifecycle(self, postgres):
         stack = Stack(self)

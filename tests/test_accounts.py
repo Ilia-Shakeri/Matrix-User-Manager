@@ -10,7 +10,9 @@ from unittest.mock import Mock, patch
 from matrix_manager.accounts import Accounts, APIError
 from matrix_manager.cli import parser
 from matrix_manager.docker import config_paths
-from matrix_manager.runtime import config_summary, dispatch, ManagerError, validate_url
+from matrix_manager.configuration import config_summary
+from matrix_manager.runtime import dispatch
+from matrix_manager.transport import ManagerError, validate_url
 from matrix_manager.terminal import private_text
 
 

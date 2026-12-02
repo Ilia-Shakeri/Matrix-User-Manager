@@ -8,8 +8,9 @@ from unittest.mock import Mock, patch
 
 from matrix_manager.backups import backup, dump_postgres, pgpass, verify_postgres, verify_sqlite
 from matrix_manager.reports import compile_report, run_report
-from matrix_manager.runtime import (active_sqlite_path, ManagerError, database_settings,
-                                    require_postgres_transport, sqlite_report, wait_for_sqlite_profile_index)
+from matrix_manager.database import (active_sqlite_path, database_settings, require_postgres_transport,
+                                     sqlite_report, wait_for_sqlite_profile_index)
+from matrix_manager.transport import ManagerError
 
 
 class ReportTests(unittest.TestCase):

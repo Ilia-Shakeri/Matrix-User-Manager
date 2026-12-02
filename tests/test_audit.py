@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from matrix_manager.audit import AuditLog
-from matrix_manager.runtime import ManagerError
+from matrix_manager.transport import ManagerError
 from matrix_manager.terminal import show
 
 

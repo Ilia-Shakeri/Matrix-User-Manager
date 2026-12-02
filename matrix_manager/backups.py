@@ -15,8 +15,9 @@ import uuid
 
 from . import __version__
 from .docker import process_error
-from .runtime import (ManagerError, POSTGRES_IDENTITY_SQL, local_postgres_host,
-                      require_postgres_transport, sqlite_readonly, validate_sqlite)
+from .database import (POSTGRES_IDENTITY_SQL, local_postgres_host, require_postgres_transport,
+                       sqlite_readonly, validate_sqlite)
+from .transport import ManagerError
 
 
 BACKUP_DIRECTORY = Path.home() / ".local" / "state" / "matrix-user-manager" / "backups"
