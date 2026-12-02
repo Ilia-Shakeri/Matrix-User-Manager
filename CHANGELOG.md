@@ -1,5 +1,27 @@
 # Changelog
 
+## [3.0.0] - 2026-12-02
+
+### Accounts
+
+- Bind account changes to the loopback listener in the selected Synapse container. Changes share a lock across manager sessions on that container.
+- Report a rejected, accepted, or unknown result so operators can check account state before retrying. Room departures have a separate status.
+- Hide external identifiers and sensitive device fields by default. Use `info --include-private` when you need them.
+- Verify reactivation with a local password on SQLite and PostgreSQL and with Synapse JWT login for an external account.
+
+### Database and operations
+
+- Check the active SQLite file and PostgreSQL server identity before backup. Write a checksum and source manifest with each verified archive.
+- Restore both archive types into fresh Synapse containers and check administrator sign-in.
+- Add `doctor` for preflight checks and support SQL report paging and `IS NULL` filters.
+- Add a private reporting policy, backup and recovery benchmarks, and checks for both GitHub source archives.
+
+### Upgrading from 2.x
+
+- Use `--server-url` for reads. For account changes, use a client listener inside the selected container and an isolated Docker network.
+- For network PostgreSQL connections, use `sslmode=verify-full` or opt in explicitly to a trusted private network with `--allow-insecure-db`. Backups need a compatible client and access to read the PostgreSQL system identifier. See the [database guide](docs/database.md).
+- Configure a separate read role for PostgreSQL reports. For scripts, update error handling to check `kind` and `outcome` in JSON errors.
+
 ## [2.0.0] - 2026-12-02
 
 ### Accounts

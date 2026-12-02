@@ -12,7 +12,7 @@ A terminal tool for administering Matrix accounts on a self-hosted Synapse serve
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-336791?logo=postgresql&logoColor=white)
 ![SQLite](https://img.shields.io/badge/SQLite-003B57?logo=sqlite&logoColor=white)
 
-[Screenshots](#screenshots) · [CLI guide](docs/cli.md) · [Database guide](docs/database.md) · [Changelog](CHANGELOG.md)
+[Screenshots](#screenshots) · [CLI guide](docs/cli.md) · [Database guide](docs/database.md) · [Operations guide](docs/operations.md) · [Changelog](CHANGELOG.md)
 
 ## Quick start
 
@@ -22,11 +22,11 @@ You need Bash, Python 3.10 or later, and access to Docker on Linux or WSL. Use a
 git clone https://github.com/Ilia-Shakeri/Matrix-User-Manager.git
 cd Matrix-User-Manager
 
-./matrix_user_manager.sh --container synapse target
+./matrix_user_manager.sh --container synapse doctor
 ./matrix_user_manager.sh --container synapse menu
 ```
 
-Replace `synapse` with your container name. The first command prints the selected server and configuration. The menu then prompts for your token. If Whiptail is installed and fits the terminal, the menu uses it. You can pick the text menu with `menu --ui text`.
+Replace `synapse` with your container name. The first command shows the selected server, listener, and database checks. The menu then prompts for your token. If Whiptail is installed and fits the terminal, the menu uses it. You can pick the text menu with `menu --ui text`.
 
 ## Screenshots
 
@@ -57,6 +57,8 @@ For PostgreSQL, configure a report role and backup client first. [PostgreSQL set
 
 - [CLI guide](docs/cli.md) covers Docker target selection, accounts, scripting, audit logs, and exit codes.
 - [Database guide](docs/database.md) covers read-only queries, PostgreSQL roles, online backups, and restore checks.
+- [Operations guide](docs/operations.md) covers preflight checks, recovery, and publishing a release.
+- [Security](SECURITY.md) explains how to report vulnerabilities in private.
 - [Contributing](CONTRIBUTING.md) explains how to run tests with disposable Synapse containers.
 - [Changelog](CHANGELOG.md) lists changes and upgrade notes by version.
 
