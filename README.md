@@ -12,7 +12,7 @@ A terminal tool for administering Matrix accounts on a self-hosted Synapse serve
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-336791?logo=postgresql&logoColor=white)
 ![SQLite](https://img.shields.io/badge/SQLite-003B57?logo=sqlite&logoColor=white)
 
-[CLI guide](docs/cli.md) · [Database guide](docs/database.md) · [Changelog](CHANGELOG.md)
+[Screenshots](#screenshots) · [CLI guide](docs/cli.md) · [Database guide](docs/database.md) · [Changelog](CHANGELOG.md)
 
 ## Quick start
 
@@ -27,6 +27,14 @@ cd Matrix-User-Manager
 ```
 
 Replace `synapse` with your container name. The first command prints the selected server and configuration. The menu then prompts for your token. If Whiptail is installed and fits the terminal, the menu uses it. You can pick the text menu with `menu --ui text`.
+
+## Screenshots
+
+The Whiptail menu and setup screen from an earlier version.
+
+![Whiptail main menu with account management, database backup, and query options](assets/whiptail-menu2.png)
+
+![Whiptail setup screen showing the Synapse container and database settings](assets/whiptail-menu.png)
 
 ## Common tasks
 
