@@ -9,7 +9,7 @@ from .audit import AuditLog
 from .backups import BACKUP_DIRECTORY, backup
 from .docker import Docker, Target
 from .reports import run_report
-from .runtime import ManagerError, validate_url
+from .runtime import local_postgres_host, ManagerError, validate_url
 from .terminal import confirm, secret, select, show
 
 
@@ -61,6 +61,7 @@ def parser():
     archive.add_argument("--pg-container", help="Container with pg_dump and pg_restore instead of host tools")
     archive.add_argument("--db-user", help="Override the configured Synapse PostgreSQL backup role")
     for operation in (report, archive):
+        operation.add_argument("--allow-insecure-db", action="store_true", help="Allow unverified PostgreSQL transport on a trusted private network")
         auth = operation.add_mutually_exclusive_group()
         auth.add_argument("--db-password-file", help="Private PostgreSQL password file")
         auth.add_argument("--db-no-password", action="store_true", help="Use PostgreSQL peer or certificate authentication")
@@ -100,7 +101,7 @@ def apply_change(client, audit, action, user, *, yes=False, admin=False, passwor
 def database_command(target, audit, command, args, *, db=None, actor=None):
     if db is None:
         db = target.worker("database", sqlite_path=args.sqlite_path)
-    if db["type"] == "sqlite" and (args.db_password_file or args.db_no_password
+    if db["type"] == "sqlite" and (args.db_password_file or args.db_no_password or args.allow_insecure_db
             or getattr(args, "db_user", None) or getattr(args, "db_read_user", None)
             or getattr(args, "pg_container", None)):
         raise ManagerError("PostgreSQL options require a PostgreSQL target.", 2)
@@ -116,12 +117,14 @@ def database_command(target, audit, command, args, *, db=None, actor=None):
         with audit.track(command, target.label, actor=actor):
             return run_report(
                 target, query, db, sqlite_path=args.sqlite_path, user=args.db_read_user, password=password,
+                allow_insecure=args.allow_insecure_db,
             )
     password = database_password(db, args)
     with audit.track(command, target.label, actor=actor):
         return backup(
             target, db, args.directory, timeout=args.timeout, sqlite_path=args.sqlite_path,
             pg_container=args.pg_container, user=args.db_user, password=password,
+            allow_insecure=args.allow_insecure_db,
         )
 
 
@@ -135,7 +138,7 @@ def interactive_database(client, audit, command, sqlite_path):
     target = client.target
     db = target.worker("database", sqlite_path=sqlite_path)
     args = argparse.Namespace(
-        sqlite_path=sqlite_path, db_password_file=None, db_no_password=False,
+        sqlite_path=sqlite_path, db_password_file=None, db_no_password=False, allow_insecure_db=False,
         db_read_user=None, db_user=None, pg_container=None, query=None, directory=BACKUP_DIRECTORY, timeout=300,
     )
     if command == "report":
@@ -149,6 +152,9 @@ def interactive_database(client, audit, command, sqlite_path):
             args.pg_container = input("PostgreSQL client container (Enter for host): ").strip() or None
             args.db_user = input("PostgreSQL backup role (Enter for configured owner): ").strip() or None
         confirm(f"Back up the {db['type']} database on {target.label}?")
+    if db["type"] == "postgres" and not local_postgres_host(db["host"]) and db.get("sslmode") != "verify-full":
+        confirm("Use the configured PostgreSQL connection on a trusted private network?")
+        args.allow_insecure_db = True
     return database_command(target, audit, command, args, db=db, actor=client.actor)
 
 

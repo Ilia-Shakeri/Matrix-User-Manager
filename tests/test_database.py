@@ -4,11 +4,12 @@ import sqlite3
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from matrix_manager.backups import backup, pgpass, verify_postgres, verify_sqlite
+from matrix_manager.backups import backup, dump_postgres, pgpass, verify_postgres, verify_sqlite
 from matrix_manager.reports import compile_report, run_report
-from matrix_manager.runtime import ManagerError, database_settings, sqlite_report, wait_for_sqlite_profile_index
+from matrix_manager.runtime import (active_sqlite_path, ManagerError, database_settings,
+                                    require_postgres_transport, sqlite_report, wait_for_sqlite_profile_index)
 
 
 class ReportTests(unittest.TestCase):
@@ -38,8 +39,10 @@ class ReportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "db #1.sqlite3"
             connection = sqlite3.connect(path)
-            connection.execute("CREATE TABLE users(name TEXT, admin INTEGER)")
-            connection.executemany("INSERT INTO users VALUES (?, ?)", [("first", 1), ("second", 0)])
+            connection.execute("CREATE TABLE users(name TEXT, admin INTEGER, password_hash TEXT)")
+            connection.execute("CREATE TABLE profiles(user_id TEXT)")
+            connection.execute("CREATE TABLE schema_version(version INTEGER)")
+            connection.executemany("INSERT INTO users(name, admin) VALUES (?, ?)", [("first", 1), ("second", 0)])
             connection.commit()
             connection.close()
             query = compile_report("SELECT name FROM users WHERE admin = 1")
@@ -51,6 +54,40 @@ class ReportTests(unittest.TestCase):
 
 
 class BackupTests(unittest.TestCase):
+    def test_local_socket_backup_stays_in_the_synapse_container(self):
+        target = SimpleNamespace(container_id="synapse", worker=Mock())
+        settings = {"host": None, "port": 5432, "dbname": "test", "user": "backup"}
+        with self.assertRaisesRegex(ManagerError, "selected Synapse container"):
+            dump_postgres(target, settings, None, 5, client_container="other")
+        target.worker.assert_not_called()
+
+    def test_changed_postgres_identity_stops_before_dump(self):
+        target = SimpleNamespace(container_id="synapse", worker=Mock(
+            return_value=["8", "test", "10", "192.0.2.10", 5432, 160000, False],
+        ))
+        settings = {"host": "pg.example.test", "port": 5432, "dbname": "test",
+                    "user": "backup", "sslmode": "verify-full"}
+        with patch("matrix_manager.backups.pg_command", return_value=b'["9","test","10","192.0.2.10",5432,160000,false]') as command:
+            with self.assertRaisesRegex(ManagerError, "different database"):
+                dump_postgres(target, settings, None, 5, client_container="pg-client")
+        self.assertEqual(command.call_count, 1)
+        self.assertEqual(command.call_args.args[1][0], "psql")
+
+    def test_remote_postgres_requires_verified_tls_or_explicit_opt_in(self):
+        with self.assertRaises(ManagerError):
+            require_postgres_transport({"host": "pg.example.test"})
+        require_postgres_transport({"host": "pg.example.test", "sslmode": "verify-full"})
+        require_postgres_transport({"host": "pg.internal"}, allow_insecure=True)
+
+    def test_sqlite_override_cannot_point_to_another_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            active = (Path(directory) / "active.db").resolve()
+            other = active.with_name("other.db")
+            active.touch()
+            other.touch()
+            with self.assertRaisesRegex(ManagerError, "active Synapse database"):
+                active_sqlite_path(str(active), str(other))
+
     def test_pgpass_preserves_special_characters(self):
         result = pgpass({"host": "::1", "port": 5555, "dbname": "test"}, "reader", r"a:b\c")
         self.assertEqual(result, b"\\:\\:1:5555:test:reader:a\\:b\\\\c\n")

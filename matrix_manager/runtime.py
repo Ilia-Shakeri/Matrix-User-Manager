@@ -18,6 +18,14 @@ import urllib.parse
 import urllib.request
 
 
+POSTGRES_IDENTITY_SQL = (
+    "SELECT json_build_array(system_identifier::text, current_database(), "
+    "(SELECT oid::text FROM pg_catalog.pg_database WHERE datname=current_database()), "
+    "host(inet_server_addr()), inet_server_port(), current_setting('server_version_num')::int, "
+    "pg_is_in_recovery())::text FROM pg_catalog.pg_control_system()"
+)
+
+
 class ManagerError(Exception):
     """An error safe to show to the operator."""
 
@@ -173,6 +181,23 @@ def register_account(config, request):
     })
 
 
+def active_sqlite_path(configured, override=None):
+    if not isinstance(configured, str) or not configured:
+        raise ManagerError("Configure the active SQLite database in Synapse.", 2)
+    path = Path(configured)
+    try:
+        if not path.is_absolute():
+            path = Path("/proc/1/cwd").resolve(strict=True) / path
+        path = path.resolve(strict=True)
+        if not path.is_file():
+            raise OSError("SQLite target is not a regular file")
+        if override and (not Path(override).is_absolute() or not Path(override).samefile(path)):
+            raise ManagerError("--sqlite-path must identify the active Synapse database.", 2)
+        return path
+    except OSError:
+        raise ManagerError("Cannot verify the active SQLite database path.", 2) from None
+
+
 def database_settings(config, sqlite_path=None):
     if config.get("databases"):
         raise ManagerError("Database operations require a single configured Synapse database.", 2)
@@ -180,14 +205,13 @@ def database_settings(config, sqlite_path=None):
     settings = database.get("args") or {}
     engine = database.get("name")
     if engine == "sqlite3":
-        path = sqlite_path or settings.get("database")
-        if not isinstance(path, str) or not Path(path).is_absolute():
-            raise ManagerError("Set --sqlite-path to the absolute path of the active SQLite database.", 2)
-        return {"type": "sqlite", "path": path}
+        path = active_sqlite_path(settings.get("database"), sqlite_path)
+        attributes = path.stat()
+        return {"type": "sqlite", "path": str(path), "file_id": [attributes.st_dev, attributes.st_ino]}
     if engine == "psycopg2":
         if sqlite_path:
             raise ManagerError("--sqlite-path can only be used with SQLite.", 2)
-        if settings.get("service") or os.environ.get("PGSERVICE"):
+        if any(settings.get(key) or os.environ.get("PG" + key.upper()) for key in ("service", "hostaddr")):
             raise ManagerError("Specify the PostgreSQL target directly for reports and backups.", 2)
         name = settings.get("dbname") or settings.get("database") or os.environ.get("PGDATABASE")
         if not isinstance(name, str) or not name or "=" in name or "://" in name:
@@ -202,10 +226,49 @@ def database_settings(config, sqlite_path=None):
             key: settings.get(key) or os.environ.get("PG" + key.upper())
             for key in ("host", "user", "sslmode", "sslrootcert", "sslcert", "sslkey")
         }
+        host = connection_options["host"]
+        if host is not None and (not isinstance(host, str) or "," in host):
+            raise ManagerError("Specify one PostgreSQL host for reports and backups.", 2)
         return {
             "type": "postgres", "dbname": name, "port": port, **connection_options,
         }
     raise ManagerError("Synapse must have an explicit SQLite or PostgreSQL database.", 2)
+
+
+def local_postgres_host(host):
+    if not host or host == "localhost" or host.startswith(("/", "@")):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def require_postgres_transport(settings, allow_insecure=False):
+    if not local_postgres_host(settings["host"]) and settings.get("sslmode") != "verify-full" and not allow_insecure:
+        raise ManagerError("Set PostgreSQL sslmode to verify-full or explicitly allow a trusted private network.", 2)
+
+
+def postgres_arguments(settings):
+    return {key: value for key, value in settings.items() if key not in {"type", "user"} and value is not None}
+
+
+def postgres_identity(settings, user, password, allow_insecure):
+    import psycopg2
+
+    require_postgres_transport(settings, allow_insecure)
+    try:
+        connection = psycopg2.connect(**postgres_arguments(settings), user=user, password=password or "", connect_timeout=5)
+        try:
+            connection.set_session(readonly=True)
+            with connection.cursor() as cursor:
+                cursor.execute("SET LOCAL statement_timeout = '5s'")
+                cursor.execute(POSTGRES_IDENTITY_SQL)
+                return json.loads(cursor.fetchone()[0])
+        finally:
+            connection.close()
+    except psycopg2.Error:
+        raise ManagerError("Cannot verify the source PostgreSQL identity. Check the backup role and its pg_control_system access.") from None
 
 
 def sqlite_readonly(path, seconds=5):
@@ -215,16 +278,16 @@ def sqlite_readonly(path, seconds=5):
 
 
 def validate_sqlite(connection):
-    connection.execute("SELECT name FROM users LIMIT 0")
+    connection.execute("SELECT name, admin, password_hash FROM users LIMIT 0")
+    connection.execute("SELECT user_id FROM profiles LIMIT 0")
+    connection.execute("SELECT version FROM schema_version LIMIT 0")
 
 
 def wait_for_sqlite_profile_index(config, sqlite_path=None, timeout=30):
     database = config.get("database") or {}
     if database.get("name") != "sqlite3":
         return
-    filename = sqlite_path or (database.get("args") or {}).get("database")
-    if not filename or not Path(filename).is_absolute():
-        raise ManagerError("Use --sqlite-path to check the active SQLite database before reactivation.", 2)
+    filename = active_sqlite_path((database.get("args") or {}).get("database"), sqlite_path)
     try:
         connection = sqlite_readonly(filename)
     except sqlite3.Error:
@@ -282,14 +345,14 @@ def sqlite_report(path, report):
         connection.close()
 
 
-def postgres_report(settings, report, user, password):
+def postgres_report(settings, report, user, password, allow_insecure=False):
     import psycopg2
 
     if not user or user == settings["user"]:
         raise ManagerError("Select a dedicated PostgreSQL read role.", 2)
-    arguments = {key: value for key, value in settings.items() if key not in {"type", "user"} and value is not None}
+    require_postgres_transport(settings, allow_insecure)
     try:
-        connection = psycopg2.connect(**arguments, user=user, password=password or "", connect_timeout=5)
+        connection = psycopg2.connect(**postgres_arguments(settings), user=user, password=password or "", connect_timeout=5)
         try:
             connection.set_session(readonly=True)
             with connection.cursor() as cursor:
@@ -332,6 +395,10 @@ def dispatch(request):
     settings = database_settings(config, request.get("sqlite_path"))
     if action == "database":
         return settings
+    if action == "postgres_identity":
+        if settings != request["database"] or settings["type"] != "postgres":
+            raise ManagerError("The PostgreSQL target changed. Resolve the target again.", 2)
+        return postgres_identity(settings, request["user"], request.get("password"), request.get("allow_insecure", False))
     if action == "report":
         if settings != request["database"]:
             raise ManagerError("The database target changed. Resolve the target again.", 2)
@@ -339,7 +406,8 @@ def dispatch(request):
         if settings["type"] == "sqlite":
             rows = sqlite_report(settings["path"], report)
         else:
-            rows = postgres_report(settings, report, request.get("user"), request.get("password"))
+            rows = postgres_report(settings, report, request.get("user"), request.get("password"),
+                                   request.get("allow_insecure", False))
         limit = report["limit"]
         return {"columns": report["columns"], "rows": rows[:limit], "truncated": len(rows) > limit}
     raise ManagerError("Unknown container operation.")

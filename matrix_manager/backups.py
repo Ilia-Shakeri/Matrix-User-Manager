@@ -2,15 +2,20 @@
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import hashlib
+import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import tempfile
 import time
 import uuid
 
-from .runtime import ManagerError, sqlite_readonly, validate_sqlite
+from . import __version__
+from .runtime import (ManagerError, POSTGRES_IDENTITY_SQL, local_postgres_host,
+                      require_postgres_transport, sqlite_readonly, validate_sqlite)
 
 
 BACKUP_DIRECTORY = Path.home() / ".local" / "state" / "matrix-user-manager" / "backups"
@@ -90,23 +95,13 @@ def host_command(command, *, timeout, env=None, stdin=None, stdout=subprocess.DE
         raise ManagerError(f"{command[0]} timed out.") from None
     if result.returncode:
         raise ManagerError(f"{command[0]} failed (exit {result.returncode}). Check PostgreSQL settings and access.")
+    return result.stdout
 
 
-def dump_postgres(target, settings, output, timeout, *, client_container=None, user=None, password=None):
-    role = user or settings["user"]
-    if not role:
-        raise ManagerError("Use --db-user for the PostgreSQL backup role.", 2)
-    command = [
-        "pg_dump", "--format=custom", "--no-password", "--lock-wait-timeout=5000",
-        "--username", role, "--port", str(settings["port"]), "--dbname", settings["dbname"],
-    ]
-    if settings["host"]:
-        command.extend(["--host", settings["host"]])
-    credentials = pgpass(settings, role, password)
-    options = pg_options(settings)
+def pg_command(target, command, credentials, options, timeout, *, client_container=None, output=subprocess.PIPE):
     if client_container:
         arguments = [f"{key}={value}" for key, value in options.items()]
-        target.docker.run(
+        return target.docker.run(
             ["exec", "-i", client_container, "sh", "-c", PG_SHELL, "sh", *arguments, *command],
             payload=credentials, output=output, timeout=timeout,
         )
@@ -118,7 +113,58 @@ def dump_postgres(target, settings, output, timeout, *, client_container=None, u
                 stream.write(credentials)
             env = {key: value for key, value in os.environ.items() if not key.upper().startswith("PG")}
             env.update(options, PGPASSFILE=str(path))
-            host_command(command, timeout=timeout, env=env, stdout=output)
+            return host_command(command, timeout=timeout, env=env, stdout=output)
+
+
+def postgres_client_version(target, name, client):
+    output = pg_command(target, [name, "--version"], b"", {}, 10, client_container=client)
+    version = re.search(rb"PostgreSQL\)\s+(\d+)", output)
+    if not version:
+        raise ManagerError("Unable to read the PostgreSQL client version.", 2)
+    return int(version[1])
+
+
+def dump_postgres(target, settings, output, timeout, *, client_container=None, user=None, password=None,
+                  allow_insecure=False):
+    role = user or settings["user"]
+    if not role:
+        raise ManagerError("Use --db-user for the PostgreSQL backup role.", 2)
+    if local_postgres_host(settings["host"]) and client_container != target.container_id:
+        raise ManagerError("A local PostgreSQL address requires pg_dump in the selected Synapse container.", 2)
+    require_postgres_transport(settings, allow_insecure)
+    source = target.worker("postgres_identity", database=settings, user=role, password=password,
+                           allow_insecure=allow_insecure)
+    if not isinstance(source, list) or len(source) != 7:
+        raise ManagerError("Unexpected PostgreSQL source identity.")
+    connect = ["--username", role, "--port", str(settings["port"]), "--dbname", settings["dbname"]]
+    if settings["host"]:
+        connect.extend(["--host", settings["host"]])
+    credentials = pgpass(settings, role, password)
+    options = pg_options(settings)
+    if source[3]:
+        options["PGHOSTADDR"] = source[3]
+    probe = ["psql", "-XAt", "--no-password", "--set", "ON_ERROR_STOP=1", "-c", POSTGRES_IDENTITY_SQL, *connect]
+
+    def verify_destination():
+        response = pg_command(target, probe, credentials, options, 10, client_container=client_container)
+        try:
+            identity = json.loads(response)
+        except (ValueError, TypeError):
+            raise ManagerError("Cannot verify the PostgreSQL backup client target.") from None
+        if identity != source:
+            raise ManagerError("The PostgreSQL backup client reached a different database or server.", 2)
+
+    verify_destination()
+    dump_version = postgres_client_version(target, "pg_dump", client_container)
+    restore_version = postgres_client_version(target, "pg_restore", client_container)
+    if dump_version < source[5] // 10000 or restore_version < dump_version:
+        raise ManagerError("Select pg_dump and pg_restore versions compatible with the source PostgreSQL server.", 2)
+    pg_command(
+        target, ["pg_dump", "--format=custom", "--no-password", "--lock-wait-timeout=5000", *connect],
+        credentials, options, timeout, client_container=client_container, output=output,
+    )
+    verify_destination()
+    return {"database": source[1], "cluster": source[0], "database_id": source[2], "server_version": source[5]}
 
 
 def verify_postgres(target, path, timeout, client_container=None):
@@ -135,8 +181,25 @@ def verify_postgres(target, path, timeout, client_container=None):
             host_command(["pg_restore", "--file=" + os.devnull], stdin=stream, timeout=timeout)
 
 
+def backup_digest(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def sync_directory(path):
+    if os.name == "posix":
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 def backup(target, settings, directory=BACKUP_DIRECTORY, *, timeout=300, sqlite_path=None,
-           pg_container=None, user=None, password=None):
+           pg_container=None, user=None, password=None, allow_insecure=False):
     if not 5 <= timeout <= 3600:
         raise ManagerError("Use a backup timeout between 5 and 3600 seconds.", 2)
     kind = settings["type"]
@@ -149,10 +212,12 @@ def backup(target, settings, directory=BACKUP_DIRECTORY, *, timeout=300, sqlite_
             if kind == "sqlite":
                 request = target.worker_request("sqlite_backup", database=settings, sqlite_path=sqlite_path, timeout=timeout)
                 target.docker.stream_worker(target.container_id, request, stream, timeout + 5)
+                source = {"database": settings["path"], "file_id": settings.get("file_id")}
             else:
                 if target.worker("database") != settings:
                     raise ManagerError("The database target changed. Resolve the target again.", 2)
-                dump_postgres(target, settings, stream, timeout, client_container=client, user=user, password=password)
+                source = dump_postgres(target, settings, stream, timeout, client_container=client, user=user,
+                                       password=password, allow_insecure=allow_insecure)
             stream.flush()
             os.fsync(stream.fileno())
             stream.close()
@@ -162,7 +227,26 @@ def backup(target, settings, directory=BACKUP_DIRECTORY, *, timeout=300, sqlite_
                 verify_postgres(target, partial, timeout, client)
             size = partial.stat().st_size
             destination = partial.with_name(filename)
-            os.replace(partial, destination)
+            manifest = destination.with_name(destination.name + ".json")
+            receipt = {
+                "backup": str(destination), "manifest": str(manifest), "bytes": size, "database": kind,
+                "verified": True, "archive_integrity": "checked", "restore_test": "not_run",
+                "sha256": backup_digest(partial), "source": source, "container_id": target.container_id,
+                "created_at": stamp, "manager_version": __version__,
+            }
+            with temporary_archive(destination.parent) as (pending_manifest, manifest_stream):
+                manifest_stream.write((json.dumps(receipt, indent=2) + "\n").encode())
+                manifest_stream.flush()
+                os.fsync(manifest_stream.fileno())
+                manifest_stream.close()
+                os.replace(partial, destination)
+                try:
+                    os.replace(pending_manifest, manifest)
+                    sync_directory(destination.parent)
+                except OSError:
+                    manifest.unlink(missing_ok=True)
+                    destination.unlink(missing_ok=True)
+                    raise
     except OSError:
         raise ManagerError("Database backup failed while writing or verifying the archive.") from None
-    return {"backup": str(destination), "bytes": size, "database": kind, "verified": True}
+    return receipt

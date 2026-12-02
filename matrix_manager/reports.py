@@ -62,10 +62,11 @@ def compile_report(query):
     return {"columns": columns, "statement": sql, "parameters": parameters, "limit": limit}
 
 
-def run_report(target, query, db, *, sqlite_path=None, user=None, password=None):
+def run_report(target, query, db, *, sqlite_path=None, user=None, password=None, allow_insecure=False):
     report = compile_report(query)
     if db["type"] == "postgres" and (not user or user == db["user"]):
         raise ManagerError("Reports require a dedicated PostgreSQL read role (--db-read-user).", 2)
     return target.worker(
         "report", report=report, database=db, sqlite_path=sqlite_path, user=user, password=password,
+        allow_insecure=allow_insecure,
     )

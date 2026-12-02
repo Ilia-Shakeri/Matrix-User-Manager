@@ -1,6 +1,7 @@
 """Disposable integration tests run only when MATRIX_MANAGER_LIVE=1."""
 
 from contextlib import suppress
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -71,7 +72,7 @@ class Stack:
     def psql(self, database, sql):
         return docker("exec", self.pg, "psql", "-XAt", "--set", "ON_ERROR_STOP=1", "-U", "postgres", "-d", database, "-c", sql)
 
-    def start(self, postgres=False):
+    def start(self, postgres=False, restore_from=None):
         config = {
             "server_name": DOMAIN, "report_stats": False, "public_baseurl": "http://127.0.0.1:8008/",
             "pid_file": "/data/homeserver.pid", "media_store_path": "/data/media_store",
@@ -87,6 +88,12 @@ class Stack:
             config["database"] = {"name": "psycopg2", "args": {
                 "user": "postgres", "password": PG_PASS, "host": self.pg, "database": "synapse",
             }}
+        if restore_from:
+            if postgres:
+                docker("exec", "-i", self.pg, "pg_restore", "--exit-on-error", "--no-owner", "--no-acl",
+                       "-U", "postgres", "--dbname=synapse", data=Path(restore_from).read_bytes())
+            else:
+                shutil.copyfile(restore_from, self.directory / "homeserver.db")
         (self.directory / "homeserver.yaml").write_text(json.dumps(config), encoding="utf-8")
         docker(
             "run", "-d", "--name", self.container, "--publish", "127.0.0.1::8008", *network,
@@ -107,7 +114,8 @@ class Stack:
         else:
             logs = docker("logs", self.container, check=False)
             raise RuntimeError(f"Synapse did not start: {logs.decode(errors='replace')[-3500:]}")
-        Accounts(Target.resolve(Docker(), self.container), None).create(ADMIN, ADMIN_PASS, True)
+        if restore_from is None:
+            Accounts(Target.resolve(Docker(), self.container), None).create(ADMIN, ADMIN_PASS, True)
         self.token_file = self.private("token", self.login(ADMIN, ADMIN_PASS)["body"]["access_token"])
 
     def private(self, name, contents):
@@ -268,6 +276,9 @@ class LiveAccounts(unittest.TestCase):
         self.assertTrue(result["verified"])
         with sqlite3.connect(Path(result["backup"])) as restored:
             self.assertEqual(restored.execute("SELECT name FROM users").fetchall(), [(f"@{ADMIN}:{DOMAIN}",)])
+        recovered = Stack(self)
+        recovered.start(restore_from=result["backup"])
+        self.assertTrue(recovered.cli("info", ADMIN)["account"]["admin"])
         self.assertEqual(stack.http("GET", "/_matrix/client/versions")["status"], 200)
 
     def test_postgres_read_role_and_actual_archive_restore(self):
@@ -278,15 +289,20 @@ class LiveAccounts(unittest.TestCase):
         stack.psql("synapse", f"CREATE ROLE matrix_report LOGIN PASSWORD '{REPORT_PASS}'")
         stack.psql("synapse", "GRANT SELECT (name, admin, deactivated, creation_ts, user_type) ON users TO matrix_report")
         query = "SELECT name FROM users WHERE admin = 1"
-        result = stack.cli("report", query, "--db-read-user", "matrix_report", "--db-password-file", str(password), authentication=False)
+        result = stack.cli("report", query, "--db-read-user", "matrix_report", "--db-password-file", str(password),
+                           "--allow-insecure-db", authentication=False)
         self.assertEqual(result["rows"], [[f"@{ADMIN}:{DOMAIN}"]])
         stack.cli("report", query, "--db-read-user", "postgres", authentication=False, expected=2)
         archive = stack.cli(
             "backup", "--directory", str(stack.directory / "archives"), "--pg-container", stack.pg,
-            "--db-password-file", str(pg_password), authentication=False,
+            "--db-password-file", str(pg_password), "--allow-insecure-db", authentication=False,
         )
         self.assertTrue(archive["verified"])
-        stack.psql("postgres", "CREATE DATABASE matrix_restore")
-        docker("exec", "-i", stack.pg, "pg_restore", "--exit-on-error", "--no-owner", "--no-acl",
-               "-U", "postgres", "--dbname=matrix_restore", data=Path(archive["backup"]).read_bytes())
-        self.assertEqual(stack.psql("matrix_restore", "SELECT name FROM users").decode(), f"@{ADMIN}:{DOMAIN}")
+        manifest = json.loads(Path(archive["manifest"]).read_text())
+        self.assertEqual(manifest["archive_integrity"], "checked")
+        self.assertEqual(manifest["restore_test"], "not_run")
+        self.assertEqual(manifest["sha256"], hashlib.sha256(Path(archive["backup"]).read_bytes()).hexdigest())
+        recovered = Stack(self)
+        recovered.start(postgres=True, restore_from=archive["backup"])
+        self.assertEqual(recovered.psql("synapse", "SELECT name FROM users").decode(), f"@{ADMIN}:{DOMAIN}")
+        self.assertTrue(recovered.cli("info", ADMIN)["account"]["admin"])
