@@ -2,13 +2,24 @@
 
 ## [2.0.0] - Unreleased
 
-- Account changes use the Synapse administrative endpoints.
-- Password reset revokes existing sessions and protected operations verify the resulting account state.
-- SQLite reactivation waits for the Synapse profile index before changing a password.
-- Target selection uses the running Docker container and parsed Synapse configuration.
-- Reports use restricted read-only queries and backups are verified before publication.
-- Optional private audit receipts omit secrets and raw query text.
-- Continuous tests cover terminal interaction, account lifecycle and restoration against isolated databases.
+### Accounts
+
+- Moved account changes to the Synapse Admin API.
+- Added lock, unlock, suspend, and unsuspend commands.
+- Password reset signs out existing devices. Account state is checked after lock, suspension, deactivation, and reactivation changes.
+- On fresh SQLite servers, reactivation waits for the Synapse profile index before changing the password.
+
+### Operations
+
+- Added explicit Docker target selection, parsed YAML configuration, and a machine-readable command mode.
+- Added read-only reports, verified online backups, and private audit receipts.
+- Added Docker tests for account lifecycle, terminal menus, and backup restoration.
+
+### Upgrading from 1.x
+
+- Run the existing Bash entry point with Python 3.10 or later installed.
+- Use a Synapse administrator token for account commands. Set up shared-secret registration to create accounts.
+- Review any old `matrix_user_manager.log` files and rotate credentials written by earlier versions. See the [CLI guide](docs/cli.md).
 
 ## [1.1.0] - 2025-09-27
 
