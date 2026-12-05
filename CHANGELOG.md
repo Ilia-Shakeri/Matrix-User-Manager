@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Keep database types visible in the narrow server picker and switch servers from the main menu.
+- Discover labelled and Compose Synapse containers, and give the picker a shared time limit for previews.
 
 ## [3.2.0] - 2026-12-05
 

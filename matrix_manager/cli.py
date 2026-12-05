@@ -1,11 +1,13 @@
 """Command-line and interactive entry points."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import PurePosixPath
 import shutil
 import sys
+import time
 
 from . import __version__
 from .accounts import Accounts
@@ -15,7 +17,7 @@ from .dbcommands import database_command, interactive_database
 from .docker import Docker, Target, host_read
 from .recovery import verify_saved_backup
 from .transport import ManagerError, validate_url
-from .terminal import Whiptail, confirm, safe_text, secret, show, text_select
+from .terminal import Whiptail, choose_option, confirm, safe_text, secret, show, text_select
 
 
 CHANGES = {
@@ -173,41 +175,50 @@ def select_menu_target(docker, args, screen, *, switching=False):
         target = Target.resolve(docker, args.container, args.config)
         return target, database_label(target, args.sqlite_path)
     candidates = docker.synapse_candidates()
-    if not candidates:
-        raise ManagerError("No running Synapse container found. Start one or pass --container NAME.", 2)
     if len(candidates) == 1 and not switching:
         target = Target.resolve(docker, candidates[0], args.config)
         return target, database_label(target, args.sqlite_path)
 
-    targets, labels = {}, {}
-    for index, name in enumerate(candidates, 1):
-        key = str(index)
+    preview_docker = docker.with_deadline(time.monotonic() + 6)
+
+    def preview(name):
         try:
-            target = Target.resolve(docker, name, args.config)
+            target = Target.resolve(preview_docker, name, args.config)
             label = database_label(target, args.sqlite_path)
-            targets[key] = (target, label)
             engine, separator, detail = label.partition(": ")
             if separator:
-                labels[key] = f"{engine} | {name} | {target.metadata['server_name']} | {detail}"
-            else:
-                labels[key] = f"{engine.partition(' (')[0]} | {name} | {target.metadata['server_name']}"
+                return f"{engine} | {name} | {target.metadata['server_name']} | {detail}"
+            return f"{engine.partition(' (')[0]} | {name} | {target.metadata['server_name']}"
         except ManagerError:
-            labels[key] = f"{name} | configuration unavailable (try --container and --config)"
+            return f"Check on open | {name}"
+
+    names = {str(index): name for index, name in enumerate(candidates, 1)}
+    with ThreadPoolExecutor(max_workers=4) as previews:
+        labels = dict(zip(names, previews.map(preview, names.values())))
+    labels["other"] = "Other running containers"
+
     while True:
-        if screen:
-            choice = screen.choose("Select Synapse", "Choose the server you want to manage.", labels,
-                                   back="Back" if switching else "Exit")
-        else:
-            choice = text_select("Select Synapse", {**labels, "0": "Back" if switching else "Exit"})
-        if choice in (None, "0"):
+        choice = choose_option(screen, "Select Synapse", "Choose the server you want to manage.", labels,
+                               back="Back" if switching else "Exit")
+        if choice is None:
             return None
-        if choice in targets:
-            return targets[choice]
-        message = "Choose a listed server with a readable configuration."
-        if screen:
-            screen.view("Target needs attention", message)
-        else:
-            print(message, file=sys.stderr)
+        try:
+            if choice == "other":
+                other = {name: name for _, name, _ in docker.running_containers() if name not in candidates}
+                if not other:
+                    raise ManagerError("There are no other running containers.", 2)
+                name = choose_option(screen, "Other running containers", "Choose the container running Synapse.", other)
+                if name is None:
+                    continue
+            else:
+                name = names[choice]
+            target = Target.resolve(docker, name, args.config)
+            return target, database_label(target, args.sqlite_path)
+        except ManagerError as error:
+            if screen:
+                screen.view("Target needs attention", str(error))
+            else:
+                print(str(error), file=sys.stderr)
 
 
 def interactive(target, audit, args, screen, database_caption):

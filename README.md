@@ -27,7 +27,7 @@ cd Matrix-User-Manager
 
 The menu selects a single running Synapse container automatically. If it finds several, choose one by container name, server name, and detected database. The selected server and database appear in the main menu. Account tools ask for a Synapse administrator token when you first open them. Database tools use Docker access and any PostgreSQL credentials needed for the task.
 
-Use **Change server** to choose another target in the same session. The menu displays the database type at the start of each picker row.
+Use **Change server** to choose another target in the same session. The menu displays the database type at the start of each picker row. Custom images can be selected under **Other running containers** or discovered with the Docker label `matrix-manager.synapse=true`.
 
 For the keyboard menu on Debian or Ubuntu, install `whiptail` with `sudo apt install whiptail`. The manager uses the text menu if Whiptail is unavailable or the terminal is smaller than 56 columns by 16 rows. Set `menu --ui text` to open it directly.
 

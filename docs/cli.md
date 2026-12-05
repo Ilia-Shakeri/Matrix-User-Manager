@@ -10,7 +10,9 @@ Start with `target` to see the Docker context, Synapse container, server name, c
 ./matrix_user_manager.sh --container synapse target --database
 ```
 
-The tool auto-selects a container when exactly one running container uses an image named `synapse` or `matrix-synapse`. With several matches, the menu lists each container, server name, and detected database. Named commands use `--container` in that case. The tool reads configuration paths from the container's command, then its Synapse environment variables, with `/data/homeserver.yaml` as the default. By default, account requests use a compatible loopback listener inside that container.
+The tool discovers running containers with a Synapse image or Compose service named `synapse` or `matrix-synapse`. Containers labelled `matrix-manager.synapse=true` also qualify. The menu selects a single match and lists previews when there are several. Slow previews say **Check on open** so you can still choose a server. Use **Other running containers** for a custom image with different metadata. Named commands use `--container` when discovery is ambiguous. [Docker container labels](https://docs.docker.com/reference/cli/docker/container/ls/#label)
+
+The tool reads configuration paths from the container's command, then its Synapse environment variables, with `/data/homeserver.yaml` as the default. By default, account requests use a compatible loopback listener inside that container.
 
 Put global options before the command.
 

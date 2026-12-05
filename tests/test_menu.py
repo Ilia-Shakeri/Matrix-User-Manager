@@ -1,6 +1,8 @@
 from types import SimpleNamespace
 from contextlib import redirect_stdout
 from io import StringIO
+import json
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -8,6 +10,7 @@ from matrix_manager.audit import AuditLog
 from matrix_manager.cli import database_label, main, run_menu, select_menu_target
 from matrix_manager.database import database_settings
 from matrix_manager.dbcommands import choose_backup_client, interactive_database
+from matrix_manager.docker import Docker
 from matrix_manager.transport import ManagerError
 
 
@@ -34,12 +37,14 @@ class MenuTargetTests(unittest.TestCase):
         postgres = Mock(metadata={"server_name": "beta.test"})
         postgres.worker.return_value = {"type": "postgres", "dbname": "synapse"}
         self.screen.choose.return_value = "2"
-        with patch("matrix_manager.cli.Target.resolve", side_effect=[sqlite, postgres]):
+        with patch("matrix_manager.cli.Target.resolve",
+                   side_effect=lambda _docker, name, _config: {"alpha": sqlite, "beta": postgres}[name]):
             self.assertEqual(select_menu_target(self.docker, self.args, self.screen),
                              (postgres, "PostgreSQL: synapse"))
         self.assertEqual(self.screen.choose.call_args.args[2], {
             "1": "SQLite | alpha | alpha.test | main.db",
             "2": "PostgreSQL | beta | beta.test | synapse",
+            "other": "Other running containers",
         })
 
     def test_multiple_databases_get_an_explicit_menu_status(self):
@@ -64,6 +69,54 @@ class MenuTargetTests(unittest.TestCase):
         self.assertEqual(select.call_args.kwargs, {"switching": True})
         self.assertEqual(args.token_file, "/first-token")
         self.assertEqual(self.screen.target, "second.test")
+
+    def test_unidentified_container_can_be_opened_from_the_picker(self):
+        self.docker.synapse_candidates.return_value = []
+        self.docker.running_containers.return_value = [("id", "custom-homeserver", "custom-image")]
+        self.screen.choose.side_effect = ["other", "custom-homeserver"]
+        target = Mock()
+        target.worker.return_value = {"type": "sqlite", "path": "/data/active.db"}
+        with patch("matrix_manager.cli.Target.resolve", return_value=target) as resolve:
+            self.assertEqual(select_menu_target(self.docker, self.args, self.screen),
+                             (target, "SQLite: active.db"))
+        resolve.assert_called_once_with(self.docker, "custom-homeserver", None)
+
+    def test_preview_timeout_leaves_a_selectable_entry_and_rechecks_the_target(self):
+        self.docker.synapse_candidates.return_value = ["a-slow", "b-ready"]
+        self.screen.choose.return_value = "1"
+        target = Mock(metadata={"server_name": "example.test"})
+        target.worker.return_value = {"type": "sqlite", "path": "/data/active.db"}
+
+        def resolve(docker, name, _config):
+            if docker is self.docker.with_deadline.return_value and name == "a-slow":
+                raise ManagerError("Preview timed out.", kind="timeout")
+            return target
+
+        with patch("matrix_manager.cli.Target.resolve", side_effect=resolve) as confirms:
+            self.assertEqual(select_menu_target(self.docker, self.args, self.screen),
+                             (target, "SQLite: active.db"))
+        self.assertEqual(self.screen.choose.call_args.args[2]["1"], "Check on open | a-slow")
+        self.assertEqual(confirms.call_args.args, (self.docker, "a-slow", None))
+
+
+class DockerDiscoveryTests(unittest.TestCase):
+    def test_image_and_explicit_metadata_identify_synapse(self):
+        rows = (
+            ["1", "official", "matrixdotorg/synapse:v1", "", ""],
+            ["2", "custom-compose", "registry/custom", "synapse", ""],
+            ["3", "custom-marked", "registry/custom", "", "true"],
+            ["4", "unrelated", "postgres:16", "database", ""],
+        )
+        client = Docker()
+        client.run = Mock(return_value="\n".join("\t".join(map(json.dumps, row)) for row in rows).encode())
+        self.assertEqual(client.synapse_candidates(), ["custom-compose", "custom-marked", "official"])
+
+    def test_expired_preview_starts_no_subprocess(self):
+        client = Docker().with_deadline(time.monotonic() - 1)
+        with patch("matrix_manager.docker.subprocess.run") as run, self.assertRaises(ManagerError) as caught:
+            client.run(["ps"])
+        self.assertEqual(caught.exception.kind, "timeout")
+        run.assert_not_called()
 
 
 class GuidedDatabaseTests(unittest.TestCase):
