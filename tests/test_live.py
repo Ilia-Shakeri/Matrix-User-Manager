@@ -398,6 +398,26 @@ class LiveAccounts(unittest.TestCase):
         self.assertIn(b"SQLite: homeserver.db", output)
         self.assertIn(b"0. Exit", output)
 
+    @unittest.skipUnless(shutil.which("whiptail"), "requires Whiptail")
+    def test_whiptail_can_verify_a_backup_when_the_target_is_absent(self):
+        stack = Stack(self)
+        archive = stack.directory / "recovery.sqlite3"
+        with sqlite3.connect(archive) as connection:
+            connection.execute("CREATE TABLE test (id INTEGER PRIMARY KEY)")
+        payload = archive.read_bytes()
+        archive.with_name(archive.name + ".json").write_text(json.dumps({
+            "database": "sqlite", "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest(),
+        }), encoding="utf-8")
+        status, output = stack.terminal("whiptail", authentication=False, steps=[
+            (b"Retry server discovery", b"\r"),
+            (b"Backup archive path", os.fsencode(archive) + b"\r"),
+            (b"<No>", b"\r"),
+            (b'"checksum": "matched"', b"\t\r"),
+            (b"Retry server discovery", b"\x1b"),
+        ])
+        self.assertEqual(status, 0)
+        self.assertNotIn(b"Synapse administrator token", output)
+
     def test_account_mutations_share_one_container_lock(self):
         stack = Stack(self)
         stack.start()

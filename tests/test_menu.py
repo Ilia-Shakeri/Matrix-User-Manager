@@ -44,6 +44,7 @@ class MenuTargetTests(unittest.TestCase):
         self.assertEqual(self.screen.choose.call_args.args[2], {
             "1": "SQLite | alpha | alpha.test | main.db",
             "2": "PostgreSQL | beta | beta.test | synapse at pg.test:5433",
+            "verify": "Verify saved backup",
             "other": "Other running containers",
         })
 
@@ -97,6 +98,16 @@ class MenuTargetTests(unittest.TestCase):
                              (target, "SQLite: active.db"))
         self.assertEqual(self.screen.choose.call_args.args[2]["1"], "Check on open | a-slow")
         self.assertEqual(confirms.call_args.args, (self.docker, "a-slow", None))
+
+    def test_reaches_archive_verification_when_docker_discovery_fails(self):
+        self.docker.synapse_candidates.side_effect = ManagerError("Docker unavailable.")
+        self.screen.choose.side_effect = ["verify", None]
+        self.screen.ask.return_value = "~/backups/fixture.db"
+        self.screen.agree.return_value = False
+        with patch("matrix_manager.cli.verify_saved_backup", return_value={"checksum": "matched"}) as verify:
+            run_menu(self.docker, AuditLog(), self.args, self.screen)
+        verify.assert_called_once_with("~/backups/fixture.db", restore_check=False, docker=self.docker)
+        self.assertIn("matched", self.screen.view.call_args.args[1])
 
 
 class DockerDiscoveryTests(unittest.TestCase):

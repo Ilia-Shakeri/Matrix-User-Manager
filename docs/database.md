@@ -99,6 +99,8 @@ Use an archive from a trusted source. Verify its checksum and, when needed, test
 
 The command finds the archive's `.json` manifest beside it. Use `--manifest` if you stored it elsewhere. The **Verify saved backup** menu action offers the same checks. A SQLite restore check opens a disposable copy and checks the schema. A PostgreSQL restore check starts a fresh container without network access, restores as a restricted database role, and removes the container after checking the schema. It selects the PostgreSQL image from the manifest. Use `--pg-major` to pick a compatible newer image when needed. [PostgreSQL restore reference](https://www.postgresql.org/docs/16/app-pgrestore.html)
 
+If Synapse is stopped, open **Verify saved backup** in the startup picker. Paths such as `~/backups/synapse-example.dump` work in both the menu and the command. A checksum check needs only the archive and manifest. A disposable PostgreSQL restore also needs Docker.
+
 These checks cover the database. To verify a full Synapse recovery, start a disposable instance with the matching Synapse settings and test a login.
 
 For SQLite, copy the archive and point a disposable Synapse instance at the copy. Compare a few expected accounts and test a login with the matching Synapse configuration.

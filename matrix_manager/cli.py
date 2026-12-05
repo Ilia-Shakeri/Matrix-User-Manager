@@ -170,6 +170,38 @@ def database_label(target, sqlite_path):
     return f"PostgreSQL: {database['dbname']} at {postgres_destination(database)}"
 
 
+def show_menu_result(screen, value):
+    if screen:
+        screen.view("Result", json.dumps(value, indent=2, ensure_ascii=False))
+    else:
+        show(value)
+
+
+def show_menu_error(screen, error):
+    if screen:
+        if error.exit_code != 3:
+            detail = f"\n\n{json.dumps(error.result, indent=2)}" if error.result else ""
+            screen.view("Action needs attention", str(error) + detail)
+    else:
+        print(str(error), file=sys.stderr)
+        if error.result:
+            show(error.result, file=sys.stderr)
+
+
+def verify_menu_backup(docker, screen):
+    try:
+        archive = (screen.ask("Verify saved backup", "Backup archive path") if screen
+                   else input("Backup archive path: ")).strip()
+        if not archive:
+            raise ManagerError("Enter the backup archive path.", 2)
+        question = "Run a disposable restore check for this trusted backup?"
+        restore = (screen.agree("Verify saved backup", question) if screen
+                   else input(question + " [y/N]: ").strip().lower() in ("y", "yes"))
+        show_menu_result(screen, verify_saved_backup(archive, restore_check=restore, docker=docker))
+    except ManagerError as error:
+        show_menu_error(screen, error)
+
+
 def select_menu_target(docker, args, screen, *, switching=False):
     if args.container:
         target = Target.resolve(docker, args.container, args.config)
@@ -195,13 +227,17 @@ def select_menu_target(docker, args, screen, *, switching=False):
     names = {str(index): name for index, name in enumerate(candidates, 1)}
     with ThreadPoolExecutor(max_workers=4) as previews:
         labels = dict(zip(names, previews.map(preview, names.values())))
+    labels["verify"] = "Verify saved backup"
     labels["other"] = "Other running containers"
+    prompt = "Choose the server you want to manage." if names else "No Synapse detected. Choose a recovery or discovery option."
 
     while True:
-        choice = choose_option(screen, "Select Synapse", "Choose the server you want to manage.", labels,
-                               back="Back" if switching else "Exit")
+        choice = choose_option(screen, "Select Synapse", prompt, labels, back="Back" if switching else "Exit")
         if choice is None:
             return None
+        if choice == "verify":
+            verify_menu_backup(docker, screen)
+            continue
         try:
             if choice == "other":
                 other = {name: name for _, name, _ in docker.running_containers() if name not in candidates}
@@ -215,10 +251,22 @@ def select_menu_target(docker, args, screen, *, switching=False):
             target = Target.resolve(docker, name, args.config)
             return target, database_label(target, args.sqlite_path)
         except ManagerError as error:
-            if screen:
-                screen.view("Target needs attention", str(error))
-            else:
-                print(str(error), file=sys.stderr)
+            show_menu_error(screen, error)
+
+
+def open_menu_target(docker, args, screen, *, switching=False):
+    while True:
+        try:
+            return select_menu_target(docker, args, screen, switching=switching)
+        except ManagerError as error:
+            choice = choose_option(screen, "Synapse unavailable", str(error), {
+                "verify": "Verify saved backup",
+                "retry": "Retry server discovery",
+            }, back="Back" if switching else "Exit")
+        if choice is None:
+            return None
+        if choice == "verify":
+            verify_menu_backup(docker, screen)
 
 
 def account_changes_available(target, server_url):
@@ -282,12 +330,6 @@ def interactive(target, audit, args, screen, database_caption):
         def agree(prompt):
             return screen.agree(title, prompt) if screen else input(prompt + " [y/N]: ").strip().lower() in ("y", "yes")
 
-        def display(value):
-            if screen:
-                screen.view("Result", json.dumps(value, indent=2, ensure_ascii=False))
-            else:
-                show(value)
-
         try:
             if choice == "0":
                 return
@@ -305,42 +347,31 @@ def interactive(target, audit, args, screen, database_caption):
                     raise ManagerError("Unknown account state.", 2)
                 browse(account_client(), screen, search, state)
             elif choice == "2":
-                display(account_client().info(ask("User ID")))
+                show_menu_result(screen, account_client().info(ask("User ID")))
             elif choice in ("3", "4"):
                 result = interactive_database(
                     target, audit, "backup" if choice == "3" else "report", args.sqlite_path,
                     ask, screen.confirm if screen else confirm, screen, actor=client.actor if client else None,
                 )
                 if result is not None:
-                    display(result)
+                    show_menu_result(screen, result)
             elif choice == verify_choice:
-                archive = ask("Backup archive path").strip()
-                if not archive:
-                    raise ManagerError("Enter the backup archive path.", 2)
-                check_restore = agree("Run a disposable restore check for this trusted backup?")
-                display(verify_saved_backup(archive, restore_check=check_restore, docker=target.docker))
+                verify_menu_backup(target.docker, screen)
             elif choice in actions:
                 action = tuple(CHANGES)[int(choice) - 5]
                 user = ask("User ID")
                 admin = action == "create" and agree("Grant administrator access?")
                 external = action == "reactivate" and agree("Use external login?")
-                display(apply_change(account_client(), audit, action, user, admin=admin,
-                                     external_auth=external, screen=screen))
+                show_menu_result(screen, apply_change(account_client(), audit, action, user, admin=admin,
+                                                      external_auth=external, screen=screen))
             else:
                 print("Choose a listed action.", file=sys.stderr)
         except ManagerError as error:
-            if screen:
-                if error.exit_code != 3:
-                    detail = f"\n\n{json.dumps(error.result, indent=2)}" if error.result else ""
-                    screen.view("Action needs attention", str(error) + detail)
-            else:
-                print(str(error), file=sys.stderr)
-                if error.result:
-                    show(error.result, file=sys.stderr)
+            show_menu_error(screen, error)
 
 
 def run_menu(docker, audit, args, screen):
-    selected = select_menu_target(docker, args, screen)
+    selected = open_menu_target(docker, args, screen)
     while selected is not None:
         target, caption = selected
         if screen:
@@ -356,7 +387,7 @@ def run_menu(docker, audit, args, screen):
         new_args.token_file = new_args.server_url = None
         if screen:
             screen.target = "Choose a Synapse server"
-        replacement = select_menu_target(docker, new_args, screen, switching=True)
+        replacement = open_menu_target(docker, new_args, screen, switching=True)
         if replacement is not None:
             args, selected = new_args, replacement
 
