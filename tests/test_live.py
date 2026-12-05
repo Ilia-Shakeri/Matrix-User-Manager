@@ -50,6 +50,7 @@ class Stack:
         self.container = self.name + "-synapse"
         self.pg = self.name + "-postgres"
         self.network = self.name + "-network"
+        self.image_alias = None
         directory = tempfile.TemporaryDirectory()
         case.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
@@ -60,10 +61,18 @@ class Stack:
     def cleanup(self):
         docker("rm", "-f", "-v", self.container, self.pg, check=False)
         docker("network", "rm", self.network, check=False)
+        if self.image_alias:
+            docker("image", "rm", self.image_alias, check=False)
 
-    def start_postgres(self, tls=False):
+    def start_postgres(self, tls=False, peer=False):
         docker("network", "create", self.network)
-        options, command = [], []
+        options, server = [], ["postgres"]
+        if peer:
+            socket_directory = self.root / "postgres-socket"
+            socket_directory.mkdir()
+            socket_directory.chmod(0o777)
+            options += ["--mount", f"type=bind,source={socket_directory},target=/fixture-socket"]
+            server += ["-c", "unix_socket_directories=/var/run/postgresql,/fixture-socket"]
         if tls:
             certs = self.root / "postgres-tls"
             certs.mkdir(mode=0o700)
@@ -76,17 +85,19 @@ class Stack:
             public = self.directory / "postgres-tls"
             public.mkdir()
             shutil.copyfile(certs / "server.crt", public / "server.crt")
-            options = ["--mount", f"type=bind,source={certs},target=/data/postgres-tls,readonly",
-                       "--entrypoint", "sh"]
-            command = ["-c", """
+            options += ["--mount", f"type=bind,source={certs},target=/data/postgres-tls,readonly",
+                        "--entrypoint", "sh"]
+            server += ["-c", "ssl=on", "-c", "ssl_key_file=/var/lib/postgresql/fixture.key",
+                       "-c", "ssl_cert_file=/var/lib/postgresql/fixture.crt",
+                       "-c", "ssl_ca_file=/var/lib/postgresql/fixture.crt"]
+            server = ["-c", """
                 set -eu
                 install -o postgres -g postgres -m 0600 /data/postgres-tls/server.key /var/lib/postgresql/fixture.key
                 install -m 0644 /data/postgres-tls/server.crt /var/lib/postgresql/fixture.crt
-                exec /usr/local/bin/docker-entrypoint.sh postgres -c ssl=on \
-                    -c ssl_key_file=/var/lib/postgresql/fixture.key -c ssl_cert_file=/var/lib/postgresql/fixture.crt
-            """]
+                exec /usr/local/bin/docker-entrypoint.sh "$@"
+            """, "sh", *server]
         docker("run", "-d", "--name", self.pg, "--network", self.network,
-               "--env", f"POSTGRES_PASSWORD={PG_PASS}", *options, POSTGRES_IMAGE, *command)
+               "--env", f"POSTGRES_PASSWORD={PG_PASS}", *options, POSTGRES_IMAGE, *server)
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             if b"accepting connections" in docker("exec", self.pg, "pg_isready", "-h", "127.0.0.1", check=False):
@@ -99,7 +110,7 @@ class Stack:
     def psql(self, database, sql):
         return docker("exec", self.pg, "psql", "-XAt", "--set", "ON_ERROR_STOP=1", "-U", "postgres", "-d", database, "-c", sql)
 
-    def start(self, postgres=False, restore_from=None, jwt=False, tls=False):
+    def start(self, postgres=False, restore_from=None, jwt=False, tls=False, peer=False, labelled_image=False):
         config = {
             "server_name": DOMAIN, "report_stats": False, "public_baseurl": "http://127.0.0.1:8008/",
             "pid_file": "/data/homeserver.pid", "media_store_path": "/data/media_store",
@@ -112,13 +123,16 @@ class Stack:
             config["jwt_config"] = {"enabled": True, "secret": JWT_SECRET, "algorithm": "HS256"}
         network = []
         if postgres:
-            self.start_postgres(tls)
+            self.start_postgres(tls, peer)
             network = ["--network", self.network]
             config["database"] = {"name": "psycopg2", "args": {
                 "user": "postgres", "password": PG_PASS, "host": self.pg, "database": "synapse",
             }}
             if tls:
                 config["database"]["args"].update(sslmode="verify-full", sslrootcert="/data/postgres-tls/server.crt")
+            if peer:
+                network += ["--mount", f"type=bind,source={self.root / 'postgres-socket'},target=/fixture-socket"]
+                config["database"]["args"]["host"] = "/fixture-socket"
         if restore_from:
             if postgres:
                 docker("exec", "-i", self.pg, "pg_restore", "--exit-on-error", "--no-owner", "--no-acl",
@@ -126,11 +140,16 @@ class Stack:
             else:
                 shutil.copyfile(restore_from, self.directory / "homeserver.db")
         (self.directory / "homeserver.yaml").write_text(json.dumps(config), encoding="utf-8")
+        labels = []
+        if labelled_image:
+            self.image_alias = self.name + ":synapse-fixture"
+            docker("tag", SYNAPSE_IMAGE, self.image_alias)
+            labels = ["--label", "matrix-manager.synapse=true"]
         docker(
-            "run", "-d", "--name", self.container, "--publish", "127.0.0.1::8008", *network,
+            "run", "-d", "--name", self.container, "--publish", "127.0.0.1::8008", *network, *labels,
             "--env", f"UID={os.getuid()}", "--env", f"GID={os.getgid()}",
             "--mount", f"type=bind,source={self.directory},target=/data",
-            SYNAPSE_IMAGE, "run",
+            self.image_alias or SYNAPSE_IMAGE, "run",
         )
         address = docker("port", self.container, "8008/tcp").decode().splitlines()[0]
         self.url = "http://" + address
@@ -148,6 +167,43 @@ class Stack:
         if restore_from is None:
             Accounts(Target.resolve(Docker(), self.container), None).create(ADMIN, ADMIN_PASS, True)
         self.token_file = self.private("token", self.login(ADMIN, ADMIN_PASS)["body"]["access_token"])
+
+    def add_postgres_auth_rule(self, rule, identity=""):
+        docker("exec", self.pg, "sh", "-c", """
+            set -eu
+            pending=$(mktemp "$PGDATA/test-hba.XXXXXX")
+            { printf '%s\n' "$1"; cat "$PGDATA/pg_hba.conf"; } > "$pending"
+            chown postgres:postgres "$pending"
+            mv "$pending" "$PGDATA/pg_hba.conf"
+            if [ -n "$2" ]; then printf '%s\n' "$2" >> "$PGDATA/pg_ident.conf"; fi
+        """, "sh", rule, identity)
+        self.psql("postgres", "SELECT pg_reload_conf()")
+
+    def configure_postgres_client_certificate(self, role):
+        certs = self.root / "postgres-tls"
+        public = self.directory / "postgres-tls"
+        request = certs / "client.csr"
+        client_key = public / "client.key"
+        client_cert = public / "client.crt"
+        extensions = certs / "client.ext"
+        extensions.write_text("basicConstraints=critical,CA:FALSE\nextendedKeyUsage=clientAuth\n", encoding="utf-8")
+        subprocess.run([
+            "openssl", "req", "-new", "-nodes", "-subj", f"/CN={role}", "-keyout", str(client_key),
+            "-out", str(request),
+        ], capture_output=True, check=True, timeout=15)
+        subprocess.run([
+            "openssl", "x509", "-req", "-in", str(request), "-CA", str(certs / "server.crt"),
+            "-CAkey", str(certs / "server.key"), "-set_serial", "2", "-days", "2",
+            "-extfile", str(extensions), "-out", str(client_cert),
+        ], capture_output=True, check=True, timeout=15)
+        client_key.chmod(0o600)
+        config_path = self.directory / "homeserver.yaml"
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        config["database"]["args"].update(
+            sslcert="/data/postgres-tls/client.crt", sslkey="/data/postgres-tls/client.key",
+        )
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        return client_key
 
     def private(self, name, contents):
         path = self.directory / name
@@ -398,6 +454,26 @@ class LiveAccounts(unittest.TestCase):
         self.assertIn(b"SQLite: homeserver.db", output)
         self.assertIn(b"0. Exit", output)
 
+    @unittest.skipUnless(shutil.which("whiptail"), "requires Whiptail")
+    def test_whiptail_can_verify_a_backup_when_the_target_is_absent(self):
+        stack = Stack(self)
+        archive = stack.directory / "recovery.sqlite3"
+        with sqlite3.connect(archive) as connection:
+            connection.execute("CREATE TABLE test (id INTEGER PRIMARY KEY)")
+        payload = archive.read_bytes()
+        archive.with_name(archive.name + ".json").write_text(json.dumps({
+            "database": "sqlite", "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest(),
+        }), encoding="utf-8")
+        status, output = stack.terminal("whiptail", authentication=False, steps=[
+            (b"Retry server discovery", b"\r"),
+            (b"Backup archive path", os.fsencode(archive) + b"\r"),
+            (b"<No>", b"\r"),
+            (b'"checksum": "matched"', b"\t\r"),
+            (b"Retry server discovery", b"\x1b"),
+        ])
+        self.assertEqual(status, 0)
+        self.assertNotIn(b"Synapse administrator token", output)
+
     def test_account_mutations_share_one_container_lock(self):
         stack = Stack(self)
         stack.start()
@@ -466,9 +542,10 @@ class LiveAccounts(unittest.TestCase):
         stack.psql("synapse", "GRANT SELECT (name, admin, deactivated, creation_ts, user_type) ON users TO matrix_report")
         if shutil.which("whiptail"):
             other = Stack(self)
-            other.start()
+            other.start(labelled_image=True)
             choose_target = b"\r" if stack.container < other.container else b"\x1bOB\r"
-            status, output = stack.terminal("whiptail", columns=104, authentication=False, discover=True, steps=[
+            choose_other = b"\x1bOB\r" if stack.container < other.container else b"\r"
+            status, output = stack.terminal("whiptail", columns=56, rows=16, authentication=False, discover=True, steps=[
                 (b"Select Synapse", choose_target),
                 (b"Database tools", b"\x1bOB\x1bOB\r"),
                 (b"Read-only report", b"\x1bOB\r"),
@@ -478,9 +555,13 @@ class LiveAccounts(unittest.TestCase):
                 (b"PostgreSQL password", REPORT_PASS.encode() + b"\r"),
                 (f"@{ADMIN}:{DOMAIN}".encode(), b"\t\r"),
                 (b"Read-only report", b"\x1b"),
-                (b"Database tools", b"\x1b"),
+                (b"Change server", b"\x1bOB\x1bOB\x1bOB\r"),
+                (b"Select Synapse", choose_other),
+                (b"SQLite: homeserver.db", b"\x1b"),
             ])
             self.assertEqual(status, 0)
+            self.assertIn(b"PostgreSQL |", output)
+            self.assertIn(b"SQLite |", output)
             self.assertIn(b"PostgreSQL: synapse", output)
             self.assertIn(b"SQLite: homeserver.db", output)
             self.assertNotIn(b"Synapse administrator token", output)
@@ -492,3 +573,43 @@ class LiveAccounts(unittest.TestCase):
         (stack.directory / "postgres-tls" / "server.crt").unlink()
         doctor = stack.cli("doctor", "--check-database", authentication=False, expected=1)
         self.assertEqual(doctor["checks"]["database_connection"]["error"]["code"], 1)
+
+    def assert_passwordless_report(self, stack, role):
+        result = stack.cli("report", "SELECT name FROM users", "--db-read-user", role,
+                           "--db-no-password", authentication=False)
+        self.assertEqual(result["rows"], [[f"@{ADMIN}:{DOMAIN}"]])
+        if shutil.which("whiptail"):
+            status, output = stack.terminal("whiptail", authentication=False, steps=[
+                (b"Change server", b"\x1bOB\x1bOB\r"),
+                (b"Read-only report", b"\x1bOB\r"),
+                (b"Custom SQL", b"\r"),
+                (b"PostgreSQL read role", role.encode() + b"\r"),
+                (b"Enter a password", b"\x1bOB\r"),
+                (f"@{ADMIN}:{DOMAIN}".encode(), b"\t\r"),
+                (b"Read-only report", b"\x1b"),
+                (b"Change server", b"\x1b"),
+            ])
+            self.assertEqual(status, 0)
+            self.assertNotIn(b"PostgreSQL password", output)
+            self.assertNotIn(b"Synapse administrator token", output)
+
+    def test_postgres_report_with_client_certificate(self):
+        stack = Stack(self)
+        stack.start(postgres=True, tls=True)
+        stack.psql("synapse", "CREATE ROLE matrix_cert LOGIN")
+        stack.psql("synapse", "GRANT SELECT (name, admin, deactivated) ON users TO matrix_cert")
+        key = stack.configure_postgres_client_certificate("matrix_cert")
+        stack.add_postgres_auth_rule("hostssl synapse matrix_cert all cert")
+        self.assert_passwordless_report(stack, "matrix_cert")
+        key.unlink()
+        stack.cli("report", "SELECT name FROM users", "--db-read-user", "matrix_cert",
+                  "--db-no-password", authentication=False, expected=1)
+
+    def test_postgres_report_with_unix_socket_peer_authentication(self):
+        stack = Stack(self)
+        stack.start(postgres=True, peer=True)
+        stack.psql("synapse", "CREATE ROLE matrix_peer LOGIN")
+        stack.psql("synapse", "GRANT SELECT (name, admin, deactivated) ON users TO matrix_peer")
+        client_user = docker("exec", stack.container, "id", "-un").decode()
+        stack.add_postgres_auth_rule("local synapse matrix_peer peer map=fixture", f"fixture {client_user} matrix_peer")
+        self.assert_passwordless_report(stack, "matrix_peer")

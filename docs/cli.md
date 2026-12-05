@@ -10,7 +10,9 @@ Start with `target` to see the Docker context, Synapse container, server name, c
 ./matrix_user_manager.sh --container synapse target --database
 ```
 
-The tool auto-selects a container when exactly one running container uses an image named `synapse` or `matrix-synapse`. With several matches, the menu lists each container, server name, and detected database. Named commands use `--container` in that case. The tool reads configuration paths from the container's command, then its Synapse environment variables, with `/data/homeserver.yaml` as the default. By default, account requests use a compatible loopback listener inside that container.
+The tool discovers running containers with a Synapse image or Compose service named `synapse` or `matrix-synapse`. Containers labelled `matrix-manager.synapse=true` also qualify. The menu selects a single match and lists previews when there are several. Slow previews say **Check on open** so you can still choose a server. Use **Other running containers** for a custom image with different metadata. Named commands use `--container` when discovery is ambiguous. [Docker container labels](https://docs.docker.com/reference/cli/docker/container/ls/#label)
+
+The tool reads configuration paths from the container's command, then its Synapse environment variables, with `/data/homeserver.yaml` as the default. By default, account requests use a compatible loopback listener inside that container.
 
 Put global options before the command.
 
@@ -26,6 +28,8 @@ Put global options before the command.
 | `--json` | Write one JSON result to stdout for a named command. |
 
 Run `doctor` to check the resolved configuration, listener, database target, and PostgreSQL client tools. Add `--check-database` to open the configured database read-only and check the Synapse schema. It returns a nonzero code when a check fails and prints no credentials. Use `--allow-insecure-db` with the database check only for a trusted private PostgreSQL network.
+
+`doctor` and both menus use the same account-write check. A compatible container listener and an isolated network are required for writes. Matrix Authentication Service and explicit `--server-url` sessions use account browsing only.
 
 ## Use the keyboard menu
 
@@ -45,6 +49,7 @@ The main menu shows the detected database before asking for credentials. It requ
 - **Browse accounts** opens a name search and state filter. Choose a result to view account details. Use **Next page** when there are more results.
 - **Manage access** groups account changes. Each change shows the account and server before asking for confirmation. **Back** is the default. This group appears when account writes are available through the selected container.
 - **Database tools** opens backup and report prompts. Results and errors stay open until dismissed.
+- **Change server** returns to the server picker. The database type comes first in each row so it stays visible in narrow terminals. Each new target starts a fresh administrator session. Explicit config, database path, server URL, and token file options apply to the initial target.
 
 Token and password dialogs hide input. The manager honors a terminal theme set through `NEWT_COLORS` or `NEWT_COLORS_FILE`.
 

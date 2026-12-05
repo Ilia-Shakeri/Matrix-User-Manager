@@ -132,8 +132,11 @@ def restore_postgres(docker, path, manifest, timeout, pg_major):
 def verify_saved_backup(path, *, manifest_path=None, restore_check=False, docker=None, timeout=300, pg_major=None):
     if not 5 <= timeout <= 3600:
         raise ManagerError("Use a restore timeout between 5 and 3600 seconds.", 2)
-    archive = Path(path).absolute()
-    sidecar = Path(manifest_path).absolute() if manifest_path else archive.with_name(archive.name + ".json")
+    try:
+        archive = Path(path).expanduser().absolute()
+        sidecar = Path(manifest_path).expanduser().absolute() if manifest_path else archive.with_name(archive.name + ".json")
+    except RuntimeError:
+        raise ManagerError("Could not expand the home directory in the backup path.", 2) from None
     manifest = read_manifest(sidecar)
     if pg_major is not None and (not restore_check or manifest["database"] != "postgres"):
         raise ManagerError("Use --pg-major with a PostgreSQL restore check.", 2)

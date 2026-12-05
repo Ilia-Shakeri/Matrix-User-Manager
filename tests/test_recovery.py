@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from matrix_manager.recovery import verify_saved_backup
 from matrix_manager.transport import ManagerError
@@ -33,3 +33,22 @@ class SavedBackupTests(unittest.TestCase):
             archive.with_suffix(".dump.json").write_text('{"database": []}', encoding="utf-8")
             with self.assertRaisesRegex(ManagerError, "supported archive type"):
                 verify_saved_backup(archive)
+
+    def test_expands_home_in_archive_and_manifest_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            archive = home / "backup.dump"
+            payload = b"PGDMP" + b"sample"
+            archive.write_bytes(payload)
+            (home / "manifest.json").write_text(json.dumps({
+                "database": "postgres", "bytes": len(payload), "sha256": hashlib.sha256(payload).hexdigest(),
+            }), encoding="utf-8")
+
+            def expand(path):
+                self.assertEqual(path.parts[0], "~")
+                return home.joinpath(*path.parts[1:])
+
+            with patch.object(Path, "expanduser", expand):
+                result = verify_saved_backup("~/backup.dump", manifest_path="~/manifest.json")
+            self.assertEqual(result["backup"], str(archive))
+            self.assertEqual(result["checksum"], "matched")

@@ -11,6 +11,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from zipfile import ZipFile
 
 from .transport import ManagerError
@@ -115,10 +116,19 @@ def host_read(request):
 
 
 class Docker:
-    def __init__(self, context=None):
+    def __init__(self, context=None, *, deadline=None):
+        self.context = context
         self.command = ["docker", "--context", context] if context else ["docker"]
+        self.deadline = deadline
+
+    def with_deadline(self, deadline):
+        return Docker(self.context, deadline=deadline)
 
     def run(self, args, *, payload=None, stdin=None, output=subprocess.PIPE, timeout=30):
+        if self.deadline is not None:
+            timeout = min(timeout, self.deadline - time.monotonic())
+            if timeout <= 0:
+                raise ManagerError("The Docker preview reached its time limit.", kind="timeout")
         try:
             completed = subprocess.run(
                 self.command + args, input=payload, stdin=stdin, stdout=output,
@@ -141,16 +151,26 @@ class Docker:
             raise ManagerError("Selected container is stopped.", 2)
         return item
 
-    def running_containers(self):
-        rows = self.run(["ps", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}"]).decode().splitlines()
+    def container_inventory(self):
+        template = "\t".join((
+            "{{json .ID}}", "{{json .Names}}", "{{json .Image}}",
+            '{{json (.Label "com.docker.compose.service")}}',
+            '{{json (.Label "matrix-manager.synapse")}}',
+        ))
+        rows = self.run(["ps", "--format", template]).decode().splitlines()
         for row in rows:
-            container_id, name, image = row.split("\t", 2)
+            container_id, name, image, service, marked = map(json.loads, row.split("\t"))
             image_name = image.split("@")[0].rsplit("/", 1)[-1].split(":")[0]
-            yield container_id, name, image_name
+            yield container_id, name, image_name, service, marked
+
+    def running_containers(self):
+        for container_id, name, image, _, _ in self.container_inventory():
+            yield container_id, name, image
 
     def synapse_candidates(self):
-        return sorted(name for _, name, image in self.running_containers()
-                      if image in {"synapse", "matrix-synapse"})
+        known = {"synapse", "matrix-synapse"}
+        return sorted(name for _, name, image, service, marked in self.container_inventory()
+                      if image in known or service in known or marked == "true")
 
     def synapse(self, explicit=None):
         if explicit:

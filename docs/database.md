@@ -10,6 +10,8 @@ Start by checking which database the tool will use.
 
 Reports and backups support a single SQLite or PostgreSQL database configured in Synapse. SQLite overrides must identify the active file. Relative paths resolve from the running container's working directory. For PostgreSQL, use a single direct endpoint or the standard `PGHOST`, `PGPORT`, `PGDATABASE`, and `PGUSER` variables in the Synapse container.
 
+Check the PostgreSQL host and port or socket displayed in the main menu and backup confirmation, especially when several servers use the same database name.
+
 Non-loopback PostgreSQL connections use `sslmode: verify-full`. If you control an isolated Docker network that already uses a different TLS mode, confirm that exception in the menu or pass `--allow-insecure-db` explicitly. Set the CA and certificate paths where the relevant PostgreSQL client can read them.
 
 ## Read-only reports
@@ -59,6 +61,8 @@ Keep the password file private with mode `0600`. Use `--db-no-password` for a ro
 
 The PostgreSQL menu offers a password or the peer or certificate authentication already configured for that connection.
 
+Peer authentication needs a local Unix socket and a role that matches the client system user or its configured mapping. Certificate authentication uses the configured client certificate and private key. The report connects from the selected Synapse container. [PostgreSQL peer authentication](https://www.postgresql.org/docs/16/auth-peer.html) · [PostgreSQL certificate authentication](https://www.postgresql.org/docs/16/auth-cert.html)
+
 ## Make a backup
 
 For SQLite, run the backup from the host that can access the Synapse container.
@@ -96,6 +100,8 @@ Use an archive from a trusted source. Verify its checksum and, when needed, test
 ```
 
 The command finds the archive's `.json` manifest beside it. Use `--manifest` if you stored it elsewhere. The **Verify saved backup** menu action offers the same checks. A SQLite restore check opens a disposable copy and checks the schema. A PostgreSQL restore check starts a fresh container without network access, restores as a restricted database role, and removes the container after checking the schema. It selects the PostgreSQL image from the manifest. Use `--pg-major` to pick a compatible newer image when needed. [PostgreSQL restore reference](https://www.postgresql.org/docs/16/app-pgrestore.html)
+
+If Synapse is stopped, open **Verify saved backup** in the startup picker. Paths such as `~/backups/synapse-example.dump` work in both the menu and the command. A checksum check needs only the archive and manifest. A disposable PostgreSQL restore also needs Docker.
 
 These checks cover the database. To verify a full Synapse recovery, start a disposable instance with the matching Synapse settings and test a login.
 

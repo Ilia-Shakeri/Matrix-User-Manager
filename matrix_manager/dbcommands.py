@@ -21,6 +21,13 @@ REPORT_PRESETS = {
 }
 
 
+def postgres_destination(db):
+    host, port = db["host"], db["port"]
+    if not host or host.startswith(("/", "@")):
+        return f"socket {host or '(default)'}, port {port}"
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
 def database_password(db, args, screen=None):
     if db["type"] == "postgres" and not args.db_no_password:
         return secret("PostgreSQL password", args.db_password_file, screen=screen)
@@ -171,7 +178,7 @@ def interactive_database(target, audit, command, sqlite_path, ask, approve, scre
     if db["type"] == "postgres":
         args.pg_container = choose_backup_client(target, db, ask, screen)
         args.db_user = ask("PostgreSQL backup role (Enter for configured owner)").strip() or None
-        database = f"PostgreSQL database {db['dbname']}"
+        database = f"PostgreSQL database {db['dbname']} at {postgres_destination(db)}"
     else:
         database = f"SQLite database {db['path']}"
     approve(f"Back up the {database} on {target.label}?")
