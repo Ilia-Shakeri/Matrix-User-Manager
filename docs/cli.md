@@ -25,9 +25,24 @@ Put global options before the command.
 | `--audit-log PATH` | Append operation receipts to a private JSON Lines file. |
 | `--json` | Write one JSON result to stdout for a named command. |
 
-`menu` is the default command and requires a terminal. It accepts `--ui auto`, `--ui text`, and `--ui whiptail`. Set `--ui text` to use the plain prompt on any terminal.
-
 Run `doctor` to check the resolved configuration, listener, database target, and PostgreSQL client tools. It reports connectivity without printing credentials.
+
+## Use the keyboard menu
+
+`menu` is the default command. It needs an interactive terminal. The default `--ui auto` and `--ui whiptail` use Whiptail when installed and the terminal has at least 56 columns and 16 rows. Otherwise the manager opens the numbered text menu. Use `--ui text` to open that menu directly.
+
+| Key | What it does |
+| --- | --- |
+| ↑ / ↓ | Move through items or scroll a result. |
+| Enter | Open the highlighted item or activate the focused button. |
+| Tab | Move between fields, the list, and buttons. |
+| Esc | Go back, cancel the current prompt, or exit from the main menu. |
+
+- **Browse accounts** opens a name search and state filter. Choose a result to view account details. Use **Next page** when there are more results.
+- **Manage access** groups account changes. Each change shows the account and server before asking for confirmation. **Back** is the default. This group appears when account writes are available through the selected container.
+- **Database tools** opens backup and report prompts. Results and errors stay open until dismissed.
+
+Token and password dialogs hide input. The manager honors a terminal theme set through `NEWT_COLORS` or `NEWT_COLORS_FILE`.
 
 ## Account commands
 

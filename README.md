@@ -26,15 +26,19 @@ cd Matrix-User-Manager
 ./matrix_user_manager.sh --container synapse menu
 ```
 
-Replace `synapse` with your container name. The first command shows the selected server, listener, and database checks. The menu then prompts for your token. If Whiptail is installed and fits the terminal, the menu uses it. You can pick the text menu with `menu --ui text`.
+Replace `synapse` with your container name. The first command checks the server, listener, and database. The menu prompts for your administrator token and shows the selected server at the top.
+
+For the keyboard menu on Debian or Ubuntu, install `whiptail` with `sudo apt install whiptail`. The manager uses the text menu if Whiptail is unavailable or the terminal is smaller than 56 columns by 16 rows. Set `menu --ui text` to open it directly.
 
 ## Screenshots
 
-The Whiptail menu and setup screen from an earlier version.
+The main menu groups account lookups, access changes, and database tools. The bar at the top shows the server and Docker target.
 
-![Whiptail main menu with account management, database backup, and query options](assets/whiptail-menu2.png)
+![Whiptail main menu with Browse accounts selected, followed by Manage access and Database tools](assets/whiptail-menu2.png)
 
-![Whiptail setup screen showing the Synapse container and database settings](assets/whiptail-menu.png)
+Search by name, filter by account state, then open an account directly from the results. Both screens use a local test server.
+
+![Whiptail account search results showing sample accounts and an administrator label](assets/whiptail-menu.png)
 
 ## Common tasks
 

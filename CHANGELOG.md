@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Group Whiptail actions into account browsing, access changes, and database tools.
+- Open account details from search results and keep results and errors in scrollable dialogs.
+- Add masked credential prompts and default account confirmations to Back.
+- Refresh the keyboard guide and README screenshots using a local Synapse fixture.
+
 ## [3.0.0] - 2026-12-02
 
 ### Accounts

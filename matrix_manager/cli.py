@@ -1,6 +1,7 @@
 """Command-line and interactive entry points."""
 
 import argparse
+import json
 import os
 import shutil
 import sys
@@ -13,7 +14,7 @@ from .docker import Docker, Target
 from .reports import run_report
 from .database import local_postgres_host
 from .transport import ManagerError, validate_url
-from .terminal import confirm, secret, select, show
+from .terminal import Whiptail, confirm, secret, show, text_select
 
 
 CHANGES = {
@@ -85,7 +86,8 @@ def parser():
     return root
 
 
-def apply_change(client, audit, action, user, *, yes=False, admin=False, password_file=None, external_auth=False):
+def apply_change(client, audit, action, user, *, yes=False, admin=False, password_file=None,
+                 external_auth=False, screen=None):
     client.require_mutation_target()
     user_id = client.user_id(user, create=action == "create")
     if external_auth and password_file:
@@ -93,10 +95,14 @@ def apply_change(client, audit, action, user, *, yes=False, admin=False, passwor
     if action in ("create", "reset-password", "reactivate") and not external_auth:
         client.require_local_passwords()
     extra = " as a server administrator" if admin else ""
-    confirm(f"{CHANGES[action]} {user_id}{extra} on {client.target.label} via {client.url}?", yes)
+    question = f"{CHANGES[action]} {user_id}{extra} on {client.target.label} via {client.url}?"
+    if screen is not None and not yes:
+        screen.confirm(question)
+    else:
+        confirm(question, yes)
     password = None
     if action in ("create", "reset-password", "reactivate") and not external_auth:
-        password = secret("New password", password_file, repeat=True)
+        password = secret("New password", password_file, repeat=True, screen=screen)
     with client.target.mutation_lock():
         client.verify_active_admin()
         with audit.track(action, client.target.label, actor=client.actor, user=user_id) as receipt:
@@ -108,7 +114,7 @@ def apply_change(client, audit, action, user, *, yes=False, admin=False, passwor
             return result
 
 
-def database_command(target, audit, command, args, *, db=None, actor=None):
+def database_command(target, audit, command, args, *, db=None, actor=None, screen=None):
     if db is None:
         db = target.worker("database", sqlite_path=args.sqlite_path)
     if db["type"] == "sqlite" and (args.db_password_file or args.db_no_password or args.allow_insecure_db
@@ -123,13 +129,13 @@ def database_command(target, audit, command, args, *, db=None, actor=None):
             query = input("SELECT query: ")
         if db["type"] == "postgres" and (not args.db_read_user or args.db_read_user == db["user"]):
             raise ManagerError("Reports require a dedicated PostgreSQL role (--db-read-user).", 2)
-        password = database_password(db, args)
+        password = database_password(db, args, screen)
         with audit.track(command, target.label, actor=actor):
             return run_report(
                 target, query, db, sqlite_path=args.sqlite_path, user=args.db_read_user, password=password,
                 allow_insecure=args.allow_insecure_db, offset=args.offset,
             )
-    password = database_password(db, args)
+    password = database_password(db, args, screen)
     with audit.track(command, target.label, actor=actor) as receipt:
         result = backup(
             target, db, args.directory, timeout=args.timeout, sqlite_path=args.sqlite_path,
@@ -140,13 +146,13 @@ def database_command(target, audit, command, args, *, db=None, actor=None):
         return result
 
 
-def database_password(db, args):
+def database_password(db, args, screen=None):
     if db["type"] == "postgres" and not args.db_no_password:
-        return secret("PostgreSQL password", args.db_password_file)
+        return secret("PostgreSQL password", args.db_password_file, screen=screen)
     return None
 
 
-def interactive_database(client, audit, command, sqlite_path):
+def interactive_database(client, audit, command, sqlite_path, ask, approve, screen):
     target = client.target
     db = target.worker("database", sqlite_path=sqlite_path)
     args = argparse.Namespace(
@@ -155,57 +161,132 @@ def interactive_database(client, audit, command, sqlite_path):
         directory=BACKUP_DIRECTORY, timeout=300,
     )
     if command == "report":
-        args.query = input("SELECT query: ")
+        args.query = ask("SELECT query")
         if db["type"] == "postgres":
-            args.db_read_user = input("PostgreSQL read role: ").strip()
+            args.db_read_user = ask("PostgreSQL read role").strip()
     else:
-        directory = input(f"Backup directory [{BACKUP_DIRECTORY}]: ").strip()
+        directory = ask(f"Backup directory [{BACKUP_DIRECTORY}]").strip()
         args.directory = directory or BACKUP_DIRECTORY
         if db["type"] == "postgres":
-            args.pg_container = input("PostgreSQL client container (Enter for host): ").strip() or None
-            args.db_user = input("PostgreSQL backup role (Enter for configured owner): ").strip() or None
-        confirm(f"Back up the {db['type']} database on {target.label}?")
+            args.pg_container = ask("PostgreSQL client container (Enter for host)").strip() or None
+            args.db_user = ask("PostgreSQL backup role (Enter for configured owner)").strip() or None
+        approve(f"Back up the {db['type']} database on {target.label}?")
     if db["type"] == "postgres" and not local_postgres_host(db["host"]) and db.get("sslmode") != "verify-full":
-        confirm("Use the configured PostgreSQL connection on a trusted private network?")
+        approve("Use the configured PostgreSQL connection on a trusted private network?")
         args.allow_insecure_db = True
-    return database_command(target, audit, command, args, db=db, actor=client.actor)
+    return database_command(target, audit, command, args, db=db, actor=client.actor, screen=screen)
 
 
-def interactive(client, audit, mode, sqlite_path=None):
+def browse(client, screen, search, state):
+    cursor = None
+    page_number = 1
+    while True:
+        page = client.list_page(cursor=cursor, search=search, state=state, size=10 if screen else 25)
+        next_cursor = page["next_token"]
+        has_next = next_cursor is not None and next_cursor != cursor
+        if screen:
+            rows = {f"user-{index}": row for index, row in enumerate(page["users"])
+                    if isinstance(row.get("name"), str)}
+            choices = {key: f"{row['name']}{'  [admin]' if row.get('admin') else ''}"
+                       for key, row in rows.items()}
+            if has_next:
+                choices["next"] = "Next page"
+            title = f"Accounts  |  Page {page_number}"
+            if not choices:
+                screen.view(title, "No accounts match this filter.")
+                return
+            prompt = "Open an account to view its details." if rows else "No matches on this page."
+            while (choice := screen.choose(title, prompt, choices)) in rows:
+                profile = client.info(rows[choice]["name"])
+                screen.view("Account details", json.dumps(profile, indent=2, ensure_ascii=False))
+            if choice != "next":
+                return
+        else:
+            show(page)
+            if not has_next or input("Enter for next page, q to return: ").strip():
+                return
+        cursor = next_cursor
+        page_number += 1
+
+
+def interactive(client, audit, screen, sqlite_path=None):
     actions = {"0": "Exit", "1": "List users", "2": "User details", "3": "Database backup", "4": "Read-only report"}
     actions.update({str(index): CHANGES[action] for index, action in enumerate(CHANGES, 5)})
+    changes = {key: actions[key].partition(",")[0].partition(" and ")[0]
+               for key in actions if int(key) >= 5}
+    sections = {
+        "accounts": ("Browse accounts", {"1": "Find accounts", "2": "Open account by ID"}),
+        "changes": ("Manage access", changes),
+        "database": ("Database tools", {key: actions[key] for key in ("3", "4")}),
+    }
+    if screen and (not client.in_container or client.target.shared_network or client.target.metadata["mas"]):
+        del sections["changes"]
+    section = None
     while True:
-        choice = select("Matrix User Manager", actions, mode)
+        if screen:
+            if section is None:
+                menu_items = {key: title for key, (title, _) in sections.items()}
+                section = screen.choose("Main menu", "Arrow keys move. Enter opens.", menu_items, back="Exit")
+                if section is None:
+                    return
+                continue
+            title, menu_items = sections[section]
+            choice = screen.choose(title, "Choose an action.", menu_items)
+            if choice is None:
+                section = None
+                continue
+        else:
+            choice = text_select("Matrix User Manager", actions)
+            title = "Matrix User Manager"
+
+        def ask(prompt):
+            return screen.ask(title, prompt) if screen else input(prompt + ": ")
+
+        def agree(prompt):
+            return screen.agree(title, prompt) if screen else input(prompt + " [y/N]: ").strip().lower() in ("y", "yes")
+
+        def display(value):
+            if screen:
+                screen.view("Result", json.dumps(value, indent=2, ensure_ascii=False))
+            else:
+                show(value)
+
         try:
             if choice == "0":
                 return
             if choice == "1":
-                search = input("Name search (Enter for all): ").strip()
-                state = input("State (all/active/deactivated/locked): ").strip() or "all"
+                search = ask("Name search (Enter for all)").strip()
+                states = {"all": "All accounts", "active": "Active accounts",
+                          "deactivated": "Deactivated accounts", "locked": "Locked accounts"}
+                state = (screen.choose(title, "Filter by account state.", states) if screen else
+                         input("State (all/active/deactivated/locked): ").strip() or "all")
+                if state is None:
+                    continue
                 if state not in {"all", "active", "deactivated", "locked"}:
                     raise ManagerError("Unknown account state.", 2)
-                cursor = None
-                while True:
-                    page = client.list_page(cursor=cursor, search=search, state=state)
-                    show(page)
-                    next_cursor = page["next_token"]
-                    if next_cursor is None or next_cursor == cursor or input("Enter for next page, q to return: ").strip():
-                        break
-                    cursor = next_cursor
+                browse(client, screen, search, state)
             elif choice == "2":
-                show(client.info(input("User ID: ")))
+                display(client.info(ask("User ID")))
             elif choice in ("3", "4"):
-                show(interactive_database(client, audit, "backup" if choice == "3" else "report", sqlite_path))
+                display(interactive_database(
+                    client, audit, "backup" if choice == "3" else "report", sqlite_path,
+                    ask, screen.confirm if screen else confirm, screen,
+                ))
             elif choice in actions:
                 action = tuple(CHANGES)[int(choice) - 5]
-                user = input("User ID: ")
-                admin = action == "create" and input("Grant administrator access? [y/N]: ").strip().lower() in ("y", "yes")
-                external = action == "reactivate" and input("Use external login? [y/N]: ").strip().lower() in ("y", "yes")
-                show(apply_change(client, audit, action, user, admin=admin, external_auth=external))
+                user = ask("User ID")
+                admin = action == "create" and agree("Grant administrator access?")
+                external = action == "reactivate" and agree("Use external login?")
+                display(apply_change(client, audit, action, user, admin=admin, external_auth=external, screen=screen))
             else:
                 print("Choose a listed action.", file=sys.stderr)
         except ManagerError as error:
-            print(str(error), file=sys.stderr)
+            if screen:
+                if error.exit_code != 3:
+                    detail = f"\n\n{json.dumps(error.result, indent=2)}" if error.result else ""
+                    screen.view("Action needs attention", str(error) + detail)
+            else:
+                print(str(error), file=sys.stderr)
 
 
 def main(argv=None):
@@ -240,12 +321,14 @@ def main(argv=None):
         if command in ("backup", "report"):
             show(database_command(target, audit, command, args), machine=args.json)
             return 0
-        token = secret("Synapse administrator token", args.token_file)
+        screen = Whiptail.open(getattr(args, "ui", "auto"), target.label) if command == "menu" else None
+        token = secret("Synapse administrator token", args.token_file, screen=screen)
         client = Accounts(target, token, args.server_url, args.sqlite_path)
         client.verify_admin()
         if command == "menu":
-            print(f"Target: {target.label} via {client.url}")
-            interactive(client, audit, getattr(args, "ui", "auto"), args.sqlite_path)
+            if not screen:
+                print(f"Target: {target.label} via {client.url}")
+            interactive(client, audit, screen, args.sqlite_path)
         elif command == "list":
             show(client.list_page(size=args.limit, cursor=args.cursor, search=args.search, state=args.state), machine=args.json)
         elif command == "info":
