@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [3.1.0] - 2026-12-05
 
 - Group Whiptail actions into account browsing, access changes, and database tools.
 - Open account details from search results and keep results and errors in scrollable dialogs.
