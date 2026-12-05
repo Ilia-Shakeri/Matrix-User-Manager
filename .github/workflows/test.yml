@@ -49,9 +49,9 @@ jobs:
           persist-credentials: false
       - name: Check shell tools
         run: |
-          if ! command -v shellcheck || ! command -v whiptail; then
+          if ! command -v shellcheck || ! command -v whiptail || ! command -v openssl; then
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends shellcheck whiptail
+            sudo apt-get install -y --no-install-recommends shellcheck whiptail openssl
           fi
           shellcheck matrix_user_manager.sh
           bash -n matrix_user_manager.sh
