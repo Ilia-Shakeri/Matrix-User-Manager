@@ -168,15 +168,15 @@ class Whiptail:
         if not self.agree("Confirm action", prompt, yes="Confirm", no="Back"):
             raise ManagerError("Cancelled.", 3)
 
-    def view(self, title, text):
+    def view(self, title, text, *, button="Back"):
         width, maximum = self.dimensions()
         lines = [line for value in text.split("\n")
                  for line in (textwrap.wrap(safe_text(value), width - 6, replace_whitespace=False) or [""])]
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8") as output:
             output.write("\n".join(lines) + "\n")
             output.flush()
-            self.dialog(title, "--textbox", output.name, width, min(maximum, max(9, len(lines) + 5)),
-                        options=("--scrolltext", "--ok-button", "Back"))
+            return self.dialog(title, "--textbox", output.name, width, min(maximum, max(9, len(lines) + 5)),
+                               options=("--scrolltext", "--ok-button", button)) is not None
 
 
 def text_select(title, options):
@@ -184,3 +184,17 @@ def text_select(title, options):
     for key, label in options.items():
         print(f"  {key}. {label}")
     return input("Choice: ").strip()
+
+
+def choose_option(screen, title, prompt, options):
+    if screen:
+        return screen.choose(title, prompt, options)
+    numbered = {str(index): key for index, key in enumerate(options, 1)}
+    labels = {index: safe_text(options[key]) for index, key in numbered.items()}
+    while True:
+        choice = text_select(f"{title}\n{prompt}", {**labels, "0": "Back"})
+        if choice == "0":
+            return None
+        if choice in numbered:
+            return numbered[choice]
+        print("Choose a listed option.", file=sys.stderr)

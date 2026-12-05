@@ -10,10 +10,9 @@ import sys
 from . import __version__
 from .accounts import Accounts
 from .audit import AuditLog
-from .backups import BACKUP_DIRECTORY, backup
+from .backups import BACKUP_DIRECTORY
+from .dbcommands import database_command, interactive_database
 from .docker import Docker, Target
-from .reports import run_report
-from .database import local_postgres_host
 from .transport import ManagerError, validate_url
 from .terminal import Whiptail, confirm, safe_text, secret, show, text_select
 
@@ -113,68 +112,6 @@ def apply_change(client, audit, action, user, *, yes=False, admin=False, passwor
                 result = client.change(action, user_id, password=password, external_auth=external_auth)
             receipt["result"] = result
             return result
-
-
-def database_command(target, audit, command, args, *, db=None, actor=None, screen=None):
-    if db is None:
-        db = target.worker("database", sqlite_path=args.sqlite_path)
-    if db["type"] == "sqlite" and (args.db_password_file or args.db_no_password or args.allow_insecure_db
-            or getattr(args, "db_user", None) or getattr(args, "db_read_user", None)
-            or getattr(args, "pg_container", None)):
-        raise ManagerError("PostgreSQL options require a PostgreSQL target.", 2)
-    if command == "report":
-        query = args.query
-        if query is None:
-            if not sys.stdin.isatty():
-                raise ManagerError("Supply the report query in command mode.", 2)
-            query = input("SELECT query: ")
-        if db["type"] == "postgres" and (not args.db_read_user or args.db_read_user == db["user"]):
-            raise ManagerError("Reports require a dedicated PostgreSQL role (--db-read-user).", 2)
-        password = database_password(db, args, screen)
-        with audit.track(command, target.label, actor=actor):
-            return run_report(
-                target, query, db, sqlite_path=args.sqlite_path, user=args.db_read_user, password=password,
-                allow_insecure=args.allow_insecure_db, offset=args.offset,
-            )
-    password = database_password(db, args, screen)
-    with audit.track(command, target.label, actor=actor) as receipt:
-        result = backup(
-            target, db, args.directory, timeout=args.timeout, sqlite_path=args.sqlite_path,
-            pg_container=args.pg_container, user=args.db_user, password=password,
-            allow_insecure=args.allow_insecure_db,
-        )
-        receipt["result"] = result
-        return result
-
-
-def database_password(db, args, screen=None):
-    if db["type"] == "postgres" and not args.db_no_password:
-        return secret("PostgreSQL password", args.db_password_file, screen=screen)
-    return None
-
-
-def interactive_database(target, audit, command, sqlite_path, ask, approve, screen, actor=None):
-    db = target.worker("database", sqlite_path=sqlite_path)
-    args = argparse.Namespace(
-        sqlite_path=sqlite_path, db_password_file=None, db_no_password=False, allow_insecure_db=False,
-        db_read_user=None, db_user=None, pg_container=None, query=None, offset=0,
-        directory=BACKUP_DIRECTORY, timeout=300,
-    )
-    if command == "report":
-        args.query = ask("SELECT query")
-        if db["type"] == "postgres":
-            args.db_read_user = ask("PostgreSQL read role").strip()
-    else:
-        directory = ask(f"Backup directory [{BACKUP_DIRECTORY}]").strip()
-        args.directory = directory or BACKUP_DIRECTORY
-        if db["type"] == "postgres":
-            args.pg_container = ask("PostgreSQL client container (Enter for host)").strip() or None
-            args.db_user = ask("PostgreSQL backup role (Enter for configured owner)").strip() or None
-        approve(f"Back up the {db['type']} database on {target.label}?")
-    if db["type"] == "postgres" and not local_postgres_host(db["host"]) and db.get("sslmode") != "verify-full":
-        approve("Use the configured PostgreSQL connection on a trusted private network?")
-        args.allow_insecure_db = True
-    return database_command(target, audit, command, args, db=db, actor=actor, screen=screen)
 
 
 def browse(client, screen, search, state):
@@ -329,10 +266,12 @@ def interactive(target, audit, args, screen, database_caption):
             elif choice == "2":
                 display(account_client().info(ask("User ID")))
             elif choice in ("3", "4"):
-                display(interactive_database(
+                result = interactive_database(
                     target, audit, "backup" if choice == "3" else "report", args.sqlite_path,
                     ask, screen.confirm if screen else confirm, screen, actor=client.actor if client else None,
-                ))
+                )
+                if result is not None:
+                    display(result)
             elif choice in actions:
                 action = tuple(CHANGES)[int(choice) - 5]
                 user = ask("User ID")

@@ -305,8 +305,8 @@ class LiveAccounts(unittest.TestCase):
             status, output = stack.terminal("whiptail", columns=56, rows=16, authentication=False, steps=[
                 (b"Database tools", b"\x1bOB\x1bOB\r"),
                 (b"Read-only report", b"\x1bOB\r"),
-                (b"SELECT query", b"SELECT name FROM users LIMIT 1\r"),
-                (b'"rows":', b"\t\r"),
+                (b"Custom SQL", b"\r"),
+                (b"Report | Page 1", b"\t\r"),
                 (b"Read-only report", b"\x1b"),
                 (b"Database tools", b"\r"),
                 (b"Open account by ID", b"\r"),
@@ -322,7 +322,7 @@ class LiveAccounts(unittest.TestCase):
             self.assertEqual(status, 0)
             self.assertIn(b"SQLite: homeserver.db", output)
             self.assertIn(b"Account details", output)
-            self.assertIn(b'"rows":', output)
+            self.assertIn(b"Report | Page 1", output)
             self.assertFalse(token in output, "Token was visible in the terminal transcript.")
 
     @unittest.skipUnless(shutil.which("whiptail"), "requires Whiptail")

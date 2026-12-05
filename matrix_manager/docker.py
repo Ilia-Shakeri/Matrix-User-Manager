@@ -141,15 +141,16 @@ class Docker:
             raise ManagerError("Selected container is stopped.", 2)
         return item
 
-    def synapse_candidates(self):
+    def running_containers(self):
         rows = self.run(["ps", "--format", "{{.ID}}\t{{.Names}}\t{{.Image}}"]).decode().splitlines()
-        candidates = []
         for row in rows:
-            _, name, image = row.split("\t", 2)
+            container_id, name, image = row.split("\t", 2)
             image_name = image.split("@")[0].rsplit("/", 1)[-1].split(":")[0]
-            if image_name in {"synapse", "matrix-synapse"}:
-                candidates.append(name)
-        return sorted(candidates)
+            yield container_id, name, image_name
+
+    def synapse_candidates(self):
+        return sorted(name for _, name, image in self.running_containers()
+                      if image in {"synapse", "matrix-synapse"})
 
     def synapse(self, explicit=None):
         if explicit:

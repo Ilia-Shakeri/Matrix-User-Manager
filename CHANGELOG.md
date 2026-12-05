@@ -4,6 +4,7 @@
 
 - Select a running Synapse server in the menu and see the database detected from its configuration.
 - Open database tools before signing in to the Synapse Admin API.
+- Pick PostgreSQL client tools and an authentication method in the menu, and browse preset reports a page at a time.
 
 ## [3.1.0] - 2026-12-05
 

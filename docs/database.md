@@ -21,6 +21,8 @@ Non-loopback PostgreSQL connections use `sslmode: verify-full`. If you control a
 
 `report` accepts a single `SELECT` from `users`. You can select `name`, `admin`, `deactivated`, `creation_ts`, and `user_type`. Use `*` to select all five fields. `creation_ts` is a Unix timestamp in seconds.
 
+In the menu, pick **All accounts**, **Administrators**, or **Deactivated accounts** without typing SQL. **Custom SQL** accepts the same queries as the command. Use **Next page** in the result to keep the same filter and credentials.
+
 Use simple comparisons in `WHERE`, join them with `AND`, or use `LIKE` on text fields. Test missing values with `IS NULL` or `IS NOT NULL`. Text matches follow the database collation and its `LIKE` behavior. Quote text with single quotes and double any single quote inside a value. The query accepts one `ORDER BY` column. The default `LIMIT` is 100 and the maximum is 500. Pass the previous result's `next_offset` as `--offset` to get the next page.
 
 The JSON response includes the columns in query order, rows as arrays, and a `truncated` flag. For example, a single matching account looks like this.
@@ -55,6 +57,8 @@ ON TABLE public.users TO matrix_report;
 
 Keep the password file private with mode `0600`. Use `--db-no-password` for a role and connection already configured for peer or certificate authentication. SQLite reports open the existing database in read-only mode.
 
+The PostgreSQL menu offers a password or the peer or certificate authentication already configured for that connection.
+
 ## Make a backup
 
 For SQLite, run the backup from the host that can access the Synapse container.
@@ -65,6 +69,8 @@ For SQLite, run the backup from the host that can access the Synapse container.
 ```
 
 For PostgreSQL, install `psql`, `pg_dump`, and `pg_restore` on the host or in an explicit client container. Client containers also need `timeout` so backup operations end even if the caller disconnects. For a loopback or Unix-socket database, use the selected Synapse container as the client so the tools see the same local endpoint.
+
+The menu selects the Synapse container for a local PostgreSQL endpoint and checks its tools before asking for a password. For network endpoints, choose detected tools on the host, a PostgreSQL container, or a named client container. The backup still checks that the client reaches the selected database.
 
 ```bash
 ./matrix_user_manager.sh --container synapse --json backup \
