@@ -45,6 +45,7 @@ The main menu shows the detected database before asking for credentials. It requ
 - **Browse accounts** opens a name search and state filter. Choose a result to view account details. Use **Next page** when there are more results.
 - **Manage access** groups account changes. Each change shows the account and server before asking for confirmation. **Back** is the default. This group appears when account writes are available through the selected container.
 - **Database tools** opens backup and report prompts. Results and errors stay open until dismissed.
+- **Change server** returns to the server picker. The database type comes first in each row so it stays visible in narrow terminals. Each new target starts a fresh administrator session. Explicit config, database path, server URL, and token file options apply to the initial target.
 
 Token and password dialogs hide input. The manager honors a terminal theme set through `NEWT_COLORS` or `NEWT_COLORS_FILE`.
 

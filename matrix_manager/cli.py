@@ -168,14 +168,14 @@ def database_label(target, sqlite_path):
     return f"PostgreSQL: {database['dbname']}"
 
 
-def select_menu_target(docker, args, screen):
+def select_menu_target(docker, args, screen, *, switching=False):
     if args.container:
         target = Target.resolve(docker, args.container, args.config)
         return target, database_label(target, args.sqlite_path)
     candidates = docker.synapse_candidates()
     if not candidates:
         raise ManagerError("No running Synapse container found. Start one or pass --container NAME.", 2)
-    if len(candidates) == 1:
+    if len(candidates) == 1 and not switching:
         target = Target.resolve(docker, candidates[0], args.config)
         return target, database_label(target, args.sqlite_path)
 
@@ -186,14 +186,19 @@ def select_menu_target(docker, args, screen):
             target = Target.resolve(docker, name, args.config)
             label = database_label(target, args.sqlite_path)
             targets[key] = (target, label)
-            labels[key] = f"{name} | {target.metadata['server_name']} | {label}"
+            engine, separator, detail = label.partition(": ")
+            if separator:
+                labels[key] = f"{engine} | {name} | {target.metadata['server_name']} | {detail}"
+            else:
+                labels[key] = f"{engine.partition(' (')[0]} | {name} | {target.metadata['server_name']}"
         except ManagerError:
             labels[key] = f"{name} | configuration unavailable (try --container and --config)"
     while True:
         if screen:
-            choice = screen.choose("Select Synapse", "Choose the server you want to manage.", labels, back="Exit")
+            choice = screen.choose("Select Synapse", "Choose the server you want to manage.", labels,
+                                   back="Back" if switching else "Exit")
         else:
-            choice = text_select("Select Synapse", {**labels, "0": "Exit"})
+            choice = text_select("Select Synapse", {**labels, "0": "Back" if switching else "Exit"})
         if choice in (None, "0"):
             return None
         if choice in targets:
@@ -212,6 +217,8 @@ def interactive(target, audit, args, screen, database_caption):
                for key in actions if int(key) >= 5}
     verify_choice = str(5 + len(CHANGES))
     actions[verify_choice] = "Verify saved backup"
+    switch_choice = str(6 + len(CHANGES))
+    actions[switch_choice] = "Change server"
     sections = {
         "accounts": ("Browse accounts", {"1": "Find accounts", "2": "Open account by ID"}),
         "changes": ("Manage access", changes),
@@ -236,9 +243,12 @@ def interactive(target, audit, args, screen, database_caption):
         if screen:
             if section is None:
                 menu_items = {key: title for key, (title, _) in sections.items()}
+                menu_items["switch"] = "Change server"
                 section = screen.choose("Main menu", database_caption, menu_items, back="Exit")
                 if section is None:
                     return
+                if section == "switch":
+                    return True
                 continue
             title, menu_items = sections[section]
             choice = screen.choose(title, "Choose an action.", menu_items)
@@ -264,6 +274,8 @@ def interactive(target, audit, args, screen, database_caption):
         try:
             if choice == "0":
                 return
+            if choice == switch_choice:
+                return True
             if choice == "1":
                 search = ask("Name search (Enter for all)").strip()
                 states = {"all": "All accounts", "active": "Active accounts",
@@ -310,6 +322,28 @@ def interactive(target, audit, args, screen, database_caption):
                     show(error.result, file=sys.stderr)
 
 
+def run_menu(docker, audit, args, screen):
+    selected = select_menu_target(docker, args, screen)
+    while selected is not None:
+        target, caption = selected
+        if screen:
+            screen.target = safe_text(target.label)
+        else:
+            print(f"Target: {safe_text(target.label)} | {safe_text(caption)}")
+        if not interactive(target, audit, args, screen, caption):
+            return
+
+        # Target-specific overrides and credentials belong to the initial server only.
+        new_args = argparse.Namespace(**vars(args))
+        new_args.container = new_args.config = new_args.sqlite_path = None
+        new_args.token_file = new_args.server_url = None
+        if screen:
+            screen.target = "Choose a Synapse server"
+        replacement = select_menu_target(docker, new_args, screen, switching=True)
+        if replacement is not None:
+            args, selected = new_args, replacement
+
+
 def main(argv=None):
     root = parser()
     args = root.parse_args(argv)
@@ -330,15 +364,7 @@ def main(argv=None):
             return 0
         if command == "menu":
             screen = Whiptail.open(getattr(args, "ui", "auto"), "Choose a Synapse server")
-            selected = select_menu_target(docker, args, screen)
-            if selected is None:
-                return 0
-            target, caption = selected
-            if screen:
-                screen.target = safe_text(target.label)
-            else:
-                print(f"Target: {safe_text(target.label)} | {safe_text(caption)}")
-            interactive(target, audit, args, screen, caption)
+            run_menu(docker, audit, args, screen)
             return 0
         target = Target.resolve(docker, args.container, args.config)
         if command in ("target", "doctor"):

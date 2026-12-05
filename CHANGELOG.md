@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Keep database types visible in the narrow server picker and switch servers from the main menu.
+
 ## [3.2.0] - 2026-12-05
 
 - Select a running Synapse server in the menu and see the database detected from its configuration.

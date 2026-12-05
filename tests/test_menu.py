@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from matrix_manager.audit import AuditLog
-from matrix_manager.cli import database_label, main, select_menu_target
+from matrix_manager.cli import database_label, main, run_menu, select_menu_target
 from matrix_manager.database import database_settings
 from matrix_manager.dbcommands import choose_backup_client, interactive_database
 from matrix_manager.transport import ManagerError
@@ -38,8 +38,8 @@ class MenuTargetTests(unittest.TestCase):
             self.assertEqual(select_menu_target(self.docker, self.args, self.screen),
                              (postgres, "PostgreSQL: synapse"))
         self.assertEqual(self.screen.choose.call_args.args[2], {
-            "1": "alpha | alpha.test | SQLite: main.db",
-            "2": "beta | beta.test | PostgreSQL: synapse",
+            "1": "SQLite | alpha | alpha.test | main.db",
+            "2": "PostgreSQL | beta | beta.test | synapse",
         })
 
     def test_multiple_databases_get_an_explicit_menu_status(self):
@@ -48,6 +48,22 @@ class MenuTargetTests(unittest.TestCase):
         target = Mock()
         target.worker.side_effect = error.exception
         self.assertIn("Multiple databases", database_label(target, None))
+
+    def test_switch_does_not_reuse_credentials_or_configuration_from_the_first_server(self):
+        args = SimpleNamespace(container="first", config=["/first.yaml"], sqlite_path="/first.db",
+                               server_url="https://first.test", token_file="/first-token")
+        first = Mock(label="first.test")
+        second = Mock(label="second.test")
+        with patch("matrix_manager.cli.select_menu_target", side_effect=[
+            (first, "SQLite"), (second, "PostgreSQL"),
+        ]) as select, patch("matrix_manager.cli.interactive", side_effect=[True, None]) as menu:
+            run_menu(self.docker, AuditLog(), args, self.screen)
+        self.assertEqual(menu.call_args.args[0], second)
+        switched_args = menu.call_args.args[2]
+        self.assertEqual(vars(switched_args), dict.fromkeys(vars(args)))
+        self.assertEqual(select.call_args.kwargs, {"switching": True})
+        self.assertEqual(args.token_file, "/first-token")
+        self.assertEqual(self.screen.target, "second.test")
 
 
 class GuidedDatabaseTests(unittest.TestCase):

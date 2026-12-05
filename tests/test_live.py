@@ -468,7 +468,8 @@ class LiveAccounts(unittest.TestCase):
             other = Stack(self)
             other.start()
             choose_target = b"\r" if stack.container < other.container else b"\x1bOB\r"
-            status, output = stack.terminal("whiptail", columns=104, authentication=False, discover=True, steps=[
+            choose_other = b"\x1bOB\r" if stack.container < other.container else b"\r"
+            status, output = stack.terminal("whiptail", columns=56, rows=16, authentication=False, discover=True, steps=[
                 (b"Select Synapse", choose_target),
                 (b"Database tools", b"\x1bOB\x1bOB\r"),
                 (b"Read-only report", b"\x1bOB\r"),
@@ -478,9 +479,13 @@ class LiveAccounts(unittest.TestCase):
                 (b"PostgreSQL password", REPORT_PASS.encode() + b"\r"),
                 (f"@{ADMIN}:{DOMAIN}".encode(), b"\t\r"),
                 (b"Read-only report", b"\x1b"),
-                (b"Database tools", b"\x1b"),
+                (b"Change server", b"\x1bOB\x1bOB\x1bOB\r"),
+                (b"Select Synapse", choose_other),
+                (b"SQLite: homeserver.db", b"\x1b"),
             ])
             self.assertEqual(status, 0)
+            self.assertIn(b"PostgreSQL |", output)
+            self.assertIn(b"SQLite |", output)
             self.assertIn(b"PostgreSQL: synapse", output)
             self.assertIn(b"SQLite: homeserver.db", output)
             self.assertNotIn(b"Synapse administrator token", output)
