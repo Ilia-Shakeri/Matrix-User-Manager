@@ -13,7 +13,7 @@ from . import __version__
 from .accounts import Accounts
 from .audit import AuditLog
 from .backups import BACKUP_DIRECTORY
-from .dbcommands import database_command, interactive_database
+from .dbcommands import database_command, interactive_database, postgres_destination
 from .docker import Docker, Target, host_read
 from .recovery import verify_saved_backup
 from .transport import ManagerError, validate_url
@@ -167,7 +167,7 @@ def database_label(target, sqlite_path):
         return "Database unavailable (see Database tools)"
     if database["type"] == "sqlite":
         return "SQLite: " + PurePosixPath(database["path"]).name
-    return f"PostgreSQL: {database['dbname']}"
+    return f"PostgreSQL: {database['dbname']} at {postgres_destination(database)}"
 
 
 def select_menu_target(docker, args, screen, *, switching=False):
@@ -221,9 +221,16 @@ def select_menu_target(docker, args, screen, *, switching=False):
                 print(str(error), file=sys.stderr)
 
 
+def account_changes_available(target, server_url):
+    return (bool(target.metadata["listener_url"]) and not server_url
+            and not target.shared_network and not target.metadata["mas"])
+
+
 def interactive(target, audit, args, screen, database_caption):
     actions = {"0": "Exit", "1": "List users", "2": "User details", "3": "Database backup", "4": "Read-only report"}
-    actions.update({str(index): CHANGES[action] for index, action in enumerate(CHANGES, 5)})
+    writes_available = account_changes_available(target, args.server_url)
+    if writes_available:
+        actions.update({str(index): CHANGES[action] for index, action in enumerate(CHANGES, 5)})
     changes = {key: actions[key].partition(",")[0].partition(" and ")[0]
                for key in actions if int(key) >= 5}
     verify_choice = str(5 + len(CHANGES))
@@ -235,8 +242,7 @@ def interactive(target, audit, args, screen, database_caption):
         "changes": ("Manage access", changes),
         "database": ("Database tools", {key: actions[key] for key in ("3", "4", verify_choice)}),
     }
-    if screen and (args.server_url or target.shared_network or target.metadata["mas"]
-                   or not target.metadata["listener_url"]):
+    if not writes_available:
         del sections["changes"]
     client = None
 
@@ -389,8 +395,8 @@ def main(argv=None):
                 result["python"] = sys.version.split()[0]
                 result["local_postgres_client"] = {name: bool(shutil.which(name))
                                                    for name in ("psql", "pg_dump", "pg_restore")}
-                result["account_changes"] = ("container_listener" if target.metadata["listener_url"]
-                                             and not target.shared_network else "unavailable")
+                result["account_changes"] = ("container_listener"
+                                             if account_changes_available(target, args.server_url) else "unavailable")
                 checks = target.worker("doctor", sqlite_path=args.sqlite_path, check_database=args.check_database,
                                        allow_insecure_db=args.allow_insecure_db)
                 if args.server_url:

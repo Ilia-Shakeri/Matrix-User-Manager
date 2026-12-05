@@ -29,6 +29,8 @@ Put global options before the command.
 
 Run `doctor` to check the resolved configuration, listener, database target, and PostgreSQL client tools. Add `--check-database` to open the configured database read-only and check the Synapse schema. It returns a nonzero code when a check fails and prints no credentials. Use `--allow-insecure-db` with the database check only for a trusted private PostgreSQL network.
 
+`doctor` and both menus use the same account-write check. A compatible container listener and an isolated network are required for writes. Matrix Authentication Service and explicit `--server-url` sessions use account browsing only.
+
 ## Use the keyboard menu
 
 `menu` is the default command. It needs an interactive terminal. The default `--ui auto` and `--ui whiptail` use Whiptail when installed and the terminal has at least 56 columns and 16 rows. Otherwise the manager opens the numbered text menu. Use `--ui text` to open that menu directly.

@@ -10,6 +10,8 @@ Start by checking which database the tool will use.
 
 Reports and backups support a single SQLite or PostgreSQL database configured in Synapse. SQLite overrides must identify the active file. Relative paths resolve from the running container's working directory. For PostgreSQL, use a single direct endpoint or the standard `PGHOST`, `PGPORT`, `PGDATABASE`, and `PGUSER` variables in the Synapse container.
 
+Check the PostgreSQL host and port or socket displayed in the main menu and backup confirmation, especially when several servers use the same database name.
+
 Non-loopback PostgreSQL connections use `sslmode: verify-full`. If you control an isolated Docker network that already uses a different TLS mode, confirm that exception in the menu or pass `--allow-insecure-db` explicitly. Set the CA and certificate paths where the relevant PostgreSQL client can read them.
 
 ## Read-only reports

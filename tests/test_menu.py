@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from matrix_manager.audit import AuditLog
 from matrix_manager.cli import database_label, main, run_menu, select_menu_target
 from matrix_manager.database import database_settings
-from matrix_manager.dbcommands import choose_backup_client, interactive_database
+from matrix_manager.dbcommands import choose_backup_client, interactive_database, postgres_destination
 from matrix_manager.docker import Docker
 from matrix_manager.transport import ManagerError
 
@@ -35,15 +35,15 @@ class MenuTargetTests(unittest.TestCase):
         sqlite = Mock(metadata={"server_name": "alpha.test"})
         sqlite.worker.return_value = {"type": "sqlite", "path": "/data/main.db"}
         postgres = Mock(metadata={"server_name": "beta.test"})
-        postgres.worker.return_value = {"type": "postgres", "dbname": "synapse"}
+        postgres.worker.return_value = {"type": "postgres", "dbname": "synapse", "host": "pg.test", "port": 5433}
         self.screen.choose.return_value = "2"
         with patch("matrix_manager.cli.Target.resolve",
                    side_effect=lambda _docker, name, _config: {"alpha": sqlite, "beta": postgres}[name]):
             self.assertEqual(select_menu_target(self.docker, self.args, self.screen),
-                             (postgres, "PostgreSQL: synapse"))
+                             (postgres, "PostgreSQL: synapse at pg.test:5433"))
         self.assertEqual(self.screen.choose.call_args.args[2], {
             "1": "SQLite | alpha | alpha.test | main.db",
-            "2": "PostgreSQL | beta | beta.test | synapse",
+            "2": "PostgreSQL | beta | beta.test | synapse at pg.test:5433",
             "other": "Other running containers",
         })
 
@@ -120,6 +120,15 @@ class DockerDiscoveryTests(unittest.TestCase):
 
 
 class GuidedDatabaseTests(unittest.TestCase):
+    def test_displayed_postgres_destinations_cover_ipv6_and_local_sockets(self):
+        for host, expected in (
+            ("2001:db8::1", "[2001:db8::1]:5433"),
+            ("/run/postgresql", "socket /run/postgresql, port 5433"),
+            (None, "socket (default), port 5433"),
+        ):
+            with self.subTest(host=host):
+                self.assertEqual(postgres_destination({"host": host, "port": 5433}), expected)
+
     def test_local_postgres_uses_the_selected_container_or_explains_missing_tools(self):
         target = Mock(container_id="synapse-fixture")
         ask, screen = Mock(), Mock()
@@ -162,10 +171,23 @@ class GuidedDatabaseTests(unittest.TestCase):
 class DoctorTests(unittest.TestCase):
     def test_doctor_prints_checks_and_returns_failure_for_a_broken_database(self):
         target = Mock(context="fixture", container="synapse", configs=["/data/homeserver.yaml"],
-                      shared_network=False, metadata={"listener_url": "http://127.0.0.1:8008"})
+                      shared_network=False, metadata={"listener_url": "http://127.0.0.1:8008", "mas": False})
         target.worker.return_value = {
             "listener": "reachable", "database": {"error": {"code": 2}}, "database_connection": "not_checked",
         }
         with patch("matrix_manager.cli.Target.resolve", return_value=target), redirect_stdout(StringIO()) as output:
             self.assertEqual(main(["--json", "doctor"]), 2)
         self.assertIn('"database": {"error": {"code": 2}}', output.getvalue())
+
+    def test_doctor_disables_account_changes_on_mas_and_read_only_endpoints(self):
+        target = Mock(context="fixture", container="synapse", configs=[], shared_network=False)
+        target.worker.return_value = {
+            "listener": "reachable", "database": {"type": "sqlite"}, "database_connection": "not_checked",
+        }
+        for mas, args in ((True, []), (False, ["--server-url", "https://matrix.test"])):
+            target.metadata = {"listener_url": "http://127.0.0.1:8008", "mas": mas}
+            with self.subTest(mas=mas), patch("matrix_manager.cli.Target.resolve", return_value=target), patch(
+                "matrix_manager.cli.host_read", return_value={"status": 200},
+            ), redirect_stdout(StringIO()) as output:
+                self.assertEqual(main(["--json", *args, "doctor"]), 0)
+                self.assertEqual(json.loads(output.getvalue())["account_changes"], "unavailable")
