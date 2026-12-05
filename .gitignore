@@ -21,6 +21,7 @@
 # node / python artifacts (if any)
 node_modules/
 __pycache__/
+*.py[cod]
 
 # secrets / env
 *.env
