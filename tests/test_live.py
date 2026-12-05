@@ -169,7 +169,7 @@ class Stack:
             raise AssertionError(f"{args[0]} exit {result.returncode} wanted {expected}: {result.stderr}")
         return json.loads(result.stdout) if result.stdout else None
 
-    def terminal(self, mode, *, columns=80, inputs=None):
+    def terminal(self, mode, *, columns=80, rows=24, inputs=None, steps=None, authentication=True):
         import fcntl
         import pty
         import select
@@ -179,17 +179,18 @@ class Stack:
         pid, master = pty.fork()
         if pid == 0:
             try:
-                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
+                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
                 os.chdir(self.directory)
-                os.execvpe("bash", ["bash", str(LAUNCHER), *self.options(), "menu", "--ui", mode],
+                os.execvpe("bash", ["bash", str(LAUNCHER), *self.options(authentication), "menu", "--ui", mode],
                            {**os.environ, "TERM": "xterm"})
             finally:
                 os._exit(127)
-        marker, response = (b"<Cancel>", b"\r") if mode == "whiptail" else (b"Choice:", b"0\n")
-        if inputs is not None:
-            marker, response = b"Choice:", inputs
+        if steps is None:
+            steps = [(b"Main menu", b"\x1b")] if mode == "whiptail" else [(b"Choice:", inputs or b"0\n")]
         buffer = b""
-        submitted = False
+        position = 0
+        pending = iter(steps)
+        step = next(pending, None)
         reaped = False
         deadline = time.monotonic() + 30
         try:
@@ -198,14 +199,18 @@ class Stack:
                 if ready:
                     with suppress(OSError):
                         buffer += os.read(master, 8192)
-                if marker in buffer and not submitted:
-                    os.write(master, response)
-                    submitted = True
+                if step and (start := buffer.find(step[0], position)) != -1:
+                    os.write(master, step[1])
+                    position = start + len(step[0])
+                    step = next(pending, None)
                 done, status = os.waitpid(pid, os.WNOHANG)
                 if done:
                     reaped = True
+                    if step:
+                        raise AssertionError(f"Terminal exited before {step[0]!r}: {buffer[-1500:]!r}")
                     return os.waitstatus_to_exitcode(status), buffer
-            raise AssertionError(f"{mode} menu did not close: {buffer[-1500:]!r}")
+            waiting = step[0] if step else "exit"
+            raise AssertionError(f"{mode} menu stalled waiting for {waiting!r}: {buffer[-900:]!r}")
         finally:
             if not reaped:
                 with suppress(ProcessLookupError):
@@ -296,9 +301,47 @@ class LiveAccounts(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertIn(b"Choice:", output)
         if shutil.which("whiptail"):
-            status, output = stack.terminal("whiptail")
+            token = stack.token_file.read_bytes()
+            status, output = stack.terminal("whiptail", columns=56, rows=16, authentication=False, steps=[
+                (b"Synapse administrator token", token + b"\r"),
+                (b"Database tools", b"\r"),
+                (b"Open account by ID", b"\r"),
+                (b"Name search", b"test-admin\r"),
+                (b"Locked accounts", b"\r"),
+                (f"@{ADMIN}:{DOMAIN}".encode(), b"\r"),
+                (b"Account details", b"\t\r"),
+                (b"Page 1", b"\x1b"),
+                (b"Open account by ID", b"\x1b"),
+                (b"Database tools", b"\x1bOB\x1bOB\r"),
+                (b"Read-only report", b"\x1bOB\r"),
+                (b"SELECT query", b"SELECT name FROM users LIMIT 1\r"),
+                (b'"rows":', b"\t\r"),
+                (b"Read-only report", b"\x1b"),
+                (b"Database tools", b"\x1b"),
+            ])
             self.assertEqual(status, 0)
-            self.assertIn(b"<Cancel>", output)
+            self.assertIn(b"Account details", output)
+            self.assertIn(b'"rows":', output)
+            self.assertFalse(token in output, "Token was visible in the terminal transcript.")
+
+    @unittest.skipUnless(shutil.which("whiptail"), "requires Whiptail")
+    def test_whiptail_mutation_defaults_to_back(self):
+        stack = Stack(self)
+        stack.start()
+        username = "fixture-" + "x" * 150
+        status, output = stack.terminal("whiptail", columns=56, rows=16, steps=[
+            (b"Database tools", b"\x1bOB\r"),
+            (b"Create account", b"\r"),
+            (b"User ID", username.encode() + b"\r"),
+            (b"Grant administrator access", b"\r"),
+            (b"<Confirm>", b"\r"),
+            (b"Reactivate account", b"\x1b"),
+            (b"Database tools", b"\x1b"),
+        ])
+        self.assertEqual(status, 0)
+        self.assertIn(b"Confirm action", output)
+        self.assertNotIn(b"New password", output)
+        stack.cli("info", username, expected=4)
 
     def test_small_terminal_defaults_to_no_on_mutation(self):
         stack = Stack(self)
