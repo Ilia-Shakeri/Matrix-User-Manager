@@ -168,7 +168,8 @@ def dump_postgres(target, settings, output, timeout, *, client_container=None, u
         credentials, options, timeout, client_container=client_container, output=output,
     )
     verify_destination()
-    return {"database": source[1], "cluster": source[0], "database_id": source[2], "server_version": source[5]}
+    return {"database": source[1], "cluster": source[0], "database_id": source[2],
+            "server_version": source[5], "pg_dump_major": dump_version}
 
 
 def verify_postgres(target, path, timeout, client_container=None):

@@ -1,5 +1,6 @@
 """Identify the active Synapse database and run read-only operations."""
 
+from contextlib import closing
 import ipaddress
 import json
 import os
@@ -40,7 +41,8 @@ def active_sqlite_path(configured, override=None):
 
 def database_settings(config, sqlite_path=None):
     if config.get("databases"):
-        raise ManagerError("Database operations require a single configured Synapse database.", 2)
+        raise ManagerError("Synapse is configured with multiple databases. Backup and reports require one database.",
+                           2, kind="multiple_databases")
     database = config.get("database") or {}
     settings = database.get("args") or {}
     engine = database.get("name")
@@ -93,6 +95,16 @@ def postgres_arguments(settings):
     return {key: value for key, value in settings.items() if key not in {"type", "user"} and value is not None}
 
 
+def postgres_application_options(config, settings):
+    options = postgres_arguments(settings)
+    if settings["user"]:
+        options["user"] = settings["user"]
+    auth = config["database"].get("args") or {}
+    if "password" in auth:
+        options["password"] = auth["password"]
+    return options
+
+
 def postgres_identity(settings, user, password, allow_insecure):
     import psycopg2
 
@@ -121,6 +133,28 @@ def validate_sqlite(connection):
     connection.execute("SELECT name, admin, password_hash FROM users LIMIT 0")
     connection.execute("SELECT user_id FROM profiles LIMIT 0")
     connection.execute("SELECT version FROM schema_version LIMIT 0")
+
+
+def check_database_connection(config, settings, allow_insecure=False):
+    if settings["type"] == "sqlite":
+        try:
+            with closing(sqlite_readonly(settings["path"])) as connection:
+                validate_sqlite(connection)
+        except sqlite3.Error:
+            raise ManagerError("Cannot read the Synapse schema in the configured SQLite database.") from None
+        return
+
+    import psycopg2
+
+    require_postgres_transport(settings, allow_insecure)
+    try:
+        with closing(psycopg2.connect(**postgres_application_options(config, settings), connect_timeout=5)) as connection:
+            connection.set_session(readonly=True)
+            with connection.cursor() as cursor:
+                cursor.execute("SET LOCAL statement_timeout = '5s'")
+                cursor.execute("SELECT name FROM public.users LIMIT 0")
+    except psycopg2.Error:
+        raise ManagerError("Cannot read the Synapse schema using the configured PostgreSQL connection.") from None
 
 
 def wait_for_sqlite_profile_index(config, sqlite_path=None, timeout=30):
@@ -156,12 +190,7 @@ def wait_for_postgres_profile_index(config, timeout=30):
     import psycopg2
 
     settings = database_settings(config)
-    auth = (config["database"].get("args") or {})
-    options = postgres_arguments(settings)
-    if settings["user"]:
-        options["user"] = settings["user"]
-    if "password" in auth:
-        options["password"] = auth["password"]
+    options = postgres_application_options(config, settings)
     deadline = time.monotonic() + timeout
     try:
         connection = psycopg2.connect(**options, connect_timeout=5)

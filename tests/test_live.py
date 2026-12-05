@@ -52,17 +52,41 @@ class Stack:
         self.network = self.name + "-network"
         directory = tempfile.TemporaryDirectory()
         case.addCleanup(directory.cleanup)
-        self.directory = Path(directory.name)
+        self.root = Path(directory.name)
+        self.directory = self.root / "synapse"
+        self.directory.mkdir()
         case.addCleanup(self.cleanup)
 
     def cleanup(self):
         docker("rm", "-f", "-v", self.container, self.pg, check=False)
         docker("network", "rm", self.network, check=False)
 
-    def start_postgres(self):
+    def start_postgres(self, tls=False):
         docker("network", "create", self.network)
+        options, command = [], []
+        if tls:
+            certs = self.root / "postgres-tls"
+            certs.mkdir(mode=0o700)
+            subprocess.run([
+                "openssl", "req", "-new", "-x509", "-nodes", "-days", "2",
+                "-subj", f"/CN={self.pg}", "-addext", f"subjectAltName=DNS:{self.pg}",
+                "-addext", "basicConstraints=critical,CA:TRUE",
+                "-keyout", str(certs / "server.key"), "-out", str(certs / "server.crt"),
+            ], capture_output=True, check=True, timeout=15)
+            public = self.directory / "postgres-tls"
+            public.mkdir()
+            shutil.copyfile(certs / "server.crt", public / "server.crt")
+            options = ["--mount", f"type=bind,source={certs},target=/data/postgres-tls,readonly",
+                       "--entrypoint", "sh"]
+            command = ["-c", """
+                set -eu
+                install -o postgres -g postgres -m 0600 /data/postgres-tls/server.key /var/lib/postgresql/fixture.key
+                install -m 0644 /data/postgres-tls/server.crt /var/lib/postgresql/fixture.crt
+                exec /usr/local/bin/docker-entrypoint.sh postgres -c ssl=on \
+                    -c ssl_key_file=/var/lib/postgresql/fixture.key -c ssl_cert_file=/var/lib/postgresql/fixture.crt
+            """]
         docker("run", "-d", "--name", self.pg, "--network", self.network,
-               "--env", f"POSTGRES_PASSWORD={PG_PASS}", POSTGRES_IMAGE)
+               "--env", f"POSTGRES_PASSWORD={PG_PASS}", *options, POSTGRES_IMAGE, *command)
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             if b"accepting connections" in docker("exec", self.pg, "pg_isready", "-h", "127.0.0.1", check=False):
@@ -75,7 +99,7 @@ class Stack:
     def psql(self, database, sql):
         return docker("exec", self.pg, "psql", "-XAt", "--set", "ON_ERROR_STOP=1", "-U", "postgres", "-d", database, "-c", sql)
 
-    def start(self, postgres=False, restore_from=None, jwt=False):
+    def start(self, postgres=False, restore_from=None, jwt=False, tls=False):
         config = {
             "server_name": DOMAIN, "report_stats": False, "public_baseurl": "http://127.0.0.1:8008/",
             "pid_file": "/data/homeserver.pid", "media_store_path": "/data/media_store",
@@ -88,11 +112,13 @@ class Stack:
             config["jwt_config"] = {"enabled": True, "secret": JWT_SECRET, "algorithm": "HS256"}
         network = []
         if postgres:
-            self.start_postgres()
+            self.start_postgres(tls)
             network = ["--network", self.network]
             config["database"] = {"name": "psycopg2", "args": {
                 "user": "postgres", "password": PG_PASS, "host": self.pg, "database": "synapse",
             }}
+            if tls:
+                config["database"]["args"].update(sslmode="verify-full", sslrootcert="/data/postgres-tls/server.crt")
         if restore_from:
             if postgres:
                 docker("exec", "-i", self.pg, "pg_restore", "--exit-on-error", "--no-owner", "--no-acl",
@@ -169,7 +195,7 @@ class Stack:
             raise AssertionError(f"{args[0]} exit {result.returncode} wanted {expected}: {result.stderr}")
         return json.loads(result.stdout) if result.stdout else None
 
-    def terminal(self, mode, *, columns=80, rows=24, inputs=None, steps=None, authentication=True):
+    def terminal(self, mode, *, columns=80, rows=24, inputs=None, steps=None, authentication=True, discover=False):
         import fcntl
         import pty
         import select
@@ -181,7 +207,10 @@ class Stack:
             try:
                 fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
                 os.chdir(self.directory)
-                os.execvpe("bash", ["bash", str(LAUNCHER), *self.options(authentication), "menu", "--ui", mode],
+                options = self.options(authentication)
+                if discover:
+                    options = options[2:]
+                os.execvpe("bash", ["bash", str(LAUNCHER), *options, "menu", "--ui", mode],
                            {**os.environ, "TERM": "xterm"})
             finally:
                 os._exit(127)
@@ -200,7 +229,11 @@ class Stack:
                     with suppress(OSError):
                         buffer += os.read(master, 8192)
                 if step and (start := buffer.find(step[0], position)) != -1:
-                    os.write(master, step[1])
+                    keys = step[1]
+                    if isinstance(keys, tuple):
+                        width, height, keys = keys
+                        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
+                    os.write(master, keys)
                     position = start + len(step[0])
                     step = next(pending, None)
                 done, status = os.waitpid(pid, os.WNOHANG)
@@ -303,25 +336,26 @@ class LiveAccounts(unittest.TestCase):
         if shutil.which("whiptail"):
             token = stack.token_file.read_bytes()
             status, output = stack.terminal("whiptail", columns=56, rows=16, authentication=False, steps=[
-                (b"Synapse administrator token", token + b"\r"),
+                (b"Database tools", b"\x1bOB\x1bOB\r"),
+                (b"Read-only report", b"\x1bOB\r"),
+                (b"Custom SQL", b"\r"),
+                (b"Report | Page 1", b"\t\r"),
+                (b"Read-only report", b"\x1b"),
                 (b"Database tools", b"\r"),
                 (b"Open account by ID", b"\r"),
                 (b"Name search", b"test-admin\r"),
                 (b"Locked accounts", b"\r"),
+                (b"Synapse administrator token", token + b"\r"),
                 (f"@{ADMIN}:{DOMAIN}".encode(), b"\r"),
                 (b"Account details", b"\t\r"),
                 (b"Page 1", b"\x1b"),
                 (b"Open account by ID", b"\x1b"),
-                (b"Database tools", b"\x1bOB\x1bOB\r"),
-                (b"Read-only report", b"\x1bOB\r"),
-                (b"SELECT query", b"SELECT name FROM users LIMIT 1\r"),
-                (b'"rows":', b"\t\r"),
-                (b"Read-only report", b"\x1b"),
                 (b"Database tools", b"\x1b"),
             ])
             self.assertEqual(status, 0)
+            self.assertIn(b"SQLite: homeserver.db", output)
             self.assertIn(b"Account details", output)
-            self.assertIn(b'"rows":', output)
+            self.assertIn(b"Report | Page 1", output)
             self.assertFalse(token in output, "Token was visible in the terminal transcript.")
 
     @unittest.skipUnless(shutil.which("whiptail"), "requires Whiptail")
@@ -352,6 +386,18 @@ class LiveAccounts(unittest.TestCase):
         self.assertIn(b"Cancelled.", output)
         stack.cli("info", "new-member", expected=4)
 
+    @unittest.skipUnless(shutil.which("whiptail"), "requires Whiptail")
+    def test_whiptail_resumes_in_text_after_resize(self):
+        stack = Stack(self)
+        stack.start()
+        status, output = stack.terminal("whiptail", authentication=False, steps=[
+            (b"Database tools", (40, 14, b"\x1b")),
+            (b"Choice:", b"0\n"),
+        ])
+        self.assertEqual(status, 0)
+        self.assertIn(b"SQLite: homeserver.db", output)
+        self.assertIn(b"0. Exit", output)
+
     def test_account_mutations_share_one_container_lock(self):
         stack = Stack(self)
         stack.start()
@@ -367,11 +413,15 @@ class LiveAccounts(unittest.TestCase):
     def test_sqlite_report_and_online_backup(self):
         stack = Stack(self)
         stack.start()
+        doctor = stack.cli("doctor", "--check-database", authentication=False)
+        self.assertEqual(doctor["checks"]["database_connection"], "reachable")
         report = stack.cli("report", "SELECT name, admin FROM users WHERE admin = 1", authentication=False)
         self.assertEqual(report["rows"], [[f"@{ADMIN}:{DOMAIN}", 1]])
         destination = stack.directory / "archives"
         result = stack.cli("backup", "--directory", str(destination), authentication=False)
         self.assertTrue(result["verified"])
+        checked = stack.cli("verify-backup", result["backup"], "--restore-check", authentication=False)
+        self.assertEqual((checked["checksum"], checked["restore_check"]), ("matched", "passed"))
         with sqlite3.connect(Path(result["backup"])) as restored:
             self.assertEqual(restored.execute("SELECT name FROM users").fetchall(), [(f"@{ADMIN}:{DOMAIN}",)])
         recovered = Stack(self)
@@ -396,6 +446,8 @@ class LiveAccounts(unittest.TestCase):
             "--db-password-file", str(pg_password), "--allow-insecure-db", authentication=False,
         )
         self.assertTrue(archive["verified"])
+        checked = stack.cli("verify-backup", archive["backup"], "--restore-check", authentication=False)
+        self.assertEqual((checked["checksum"], checked["restore_check"]), ("matched", "passed"))
         manifest = json.loads(Path(archive["manifest"]).read_text())
         self.assertEqual(manifest["archive_integrity"], "checked")
         self.assertEqual(manifest["restore_test"], "not_run")
@@ -404,3 +456,39 @@ class LiveAccounts(unittest.TestCase):
         recovered.start(postgres=True, restore_from=archive["backup"])
         self.assertEqual(recovered.psql("synapse", "SELECT name FROM users").decode(), f"@{ADMIN}:{DOMAIN}")
         self.assertTrue(recovered.cli("info", ADMIN)["account"]["admin"])
+
+    def test_postgres_verified_tls_and_menu_discovery(self):
+        stack = Stack(self)
+        stack.start(postgres=True, tls=True)
+        doctor = stack.cli("doctor", "--check-database", authentication=False)
+        self.assertEqual(doctor["checks"]["database_connection"], "reachable")
+        stack.psql("synapse", f"CREATE ROLE matrix_report LOGIN PASSWORD '{REPORT_PASS}'")
+        stack.psql("synapse", "GRANT SELECT (name, admin, deactivated, creation_ts, user_type) ON users TO matrix_report")
+        if shutil.which("whiptail"):
+            other = Stack(self)
+            other.start()
+            choose_target = b"\r" if stack.container < other.container else b"\x1bOB\r"
+            status, output = stack.terminal("whiptail", columns=104, authentication=False, discover=True, steps=[
+                (b"Select Synapse", choose_target),
+                (b"Database tools", b"\x1bOB\x1bOB\r"),
+                (b"Read-only report", b"\x1bOB\r"),
+                (b"Custom SQL", b"\r"),
+                (b"PostgreSQL read role", b"matrix_report\r"),
+                (b"Enter a password", b"\r"),
+                (b"PostgreSQL password", REPORT_PASS.encode() + b"\r"),
+                (f"@{ADMIN}:{DOMAIN}".encode(), b"\t\r"),
+                (b"Read-only report", b"\x1b"),
+                (b"Database tools", b"\x1b"),
+            ])
+            self.assertEqual(status, 0)
+            self.assertIn(b"PostgreSQL: synapse", output)
+            self.assertIn(b"SQLite: homeserver.db", output)
+            self.assertNotIn(b"Synapse administrator token", output)
+            self.assertFalse(REPORT_PASS.encode() in output, "PostgreSQL password was visible.")
+        password = stack.private("pg-password", PG_PASS)
+        archive = stack.cli("backup", "--directory", str(stack.directory / "archives"),
+                            "--pg-container", stack.pg, "--db-password-file", str(password), authentication=False)
+        self.assertTrue(archive["verified"])
+        (stack.directory / "postgres-tls" / "server.crt").unlink()
+        doctor = stack.cli("doctor", "--check-database", authentication=False, expected=1)
+        self.assertEqual(doctor["checks"]["database_connection"]["error"]["code"], 1)

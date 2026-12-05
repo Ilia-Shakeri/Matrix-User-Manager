@@ -9,7 +9,7 @@ import sqlite3
 import sys
 
 from .configuration import config_summary, listener_url, load_config, registration_secret
-from .database import (database_settings, postgres_identity, postgres_report, sqlite_backup, sqlite_report,
+from .database import (check_database_connection, database_settings, postgres_identity, postgres_report, sqlite_backup, sqlite_report,
                        wait_for_postgres_profile_index, wait_for_sqlite_profile_index)
 from .transport import ManagerError, synapse_request
 
@@ -55,7 +55,7 @@ def dispatch(request):
             return wait_for_postgres_profile_index(config)
         return wait_for_sqlite_profile_index(config, request.get("sqlite_path"))
     if action == "doctor":
-        result = {"runtime": sys.version.split()[0], "listener": "unknown",
+        result = {"runtime": sys.version.split()[0], "listener": "unavailable", "database_connection": "not_checked",
                   "postgres_client": {name: bool(shutil.which(name)) for name in ("psql", "pg_dump", "pg_restore")}}
         url = listener_url(config)
         if url:
@@ -68,6 +68,13 @@ def dispatch(request):
             result["database"] = database_settings(config, request.get("sqlite_path"))
         except ManagerError as error:
             result["database"] = {"error": error.as_record()}
+        else:
+            if request.get("check_database"):
+                try:
+                    check_database_connection(config, result["database"], request.get("allow_insecure_db", False))
+                    result["database_connection"] = "reachable"
+                except ManagerError as error:
+                    result["database_connection"] = {"error": error.as_record()}
         return result
     settings = database_settings(config, request.get("sqlite_path"))
     if action == "database":
