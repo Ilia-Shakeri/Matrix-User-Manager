@@ -61,6 +61,8 @@ Keep the password file private with mode `0600`. Use `--db-no-password` for a ro
 
 The PostgreSQL menu offers a password or the peer or certificate authentication already configured for that connection.
 
+Peer authentication needs a local Unix socket and a role that matches the client system user or its configured mapping. Certificate authentication uses the configured client certificate and private key. The report connects from the selected Synapse container. [PostgreSQL peer authentication](https://www.postgresql.org/docs/16/auth-peer.html) · [PostgreSQL certificate authentication](https://www.postgresql.org/docs/16/auth-cert.html)
+
 ## Make a backup
 
 For SQLite, run the backup from the host that can access the Synapse container.
