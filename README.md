@@ -1,3 +1,5 @@
+<img src="assets/matrix-user-manager.svg" width="412" alt="User Manager emblem alongside the Matrix protocol logo">
+
 # Matrix User Manager
 
 A terminal tool for administering Matrix accounts on a self-hosted Synapse server. Use the menu for one-off tasks or run commands directly for scripts. Account changes go through the Synapse Admin API, and database backups run while Synapse stays online.
@@ -52,7 +54,7 @@ Search by name, filter by account state, then open an account directly from the 
 | Export a database backup | `backup --directory /secure/backups` |
 | Pull a read-only list of user records | `report "SELECT name, admin FROM users LIMIT 25"` |
 
-Run these after `./matrix_user_manager.sh --container synapse`. Use `--help` on any command for its options.
+Prefix each command with `./matrix_user_manager.sh --container synapse`. Use `--help` on any command for its options.
 
 For PostgreSQL, configure a report role and backup client first. [PostgreSQL setup](docs/database.md)
 
@@ -69,4 +71,6 @@ For PostgreSQL, configure a report role and backup client first. [PostgreSQL set
 
 ## License
 
-Released under the [MIT License](LICENSE).
+The project code is released under the [MIT License](LICENSE).
+
+The [Matrix wordmark](https://matrix.org/branding/) is a trademark of [The Matrix.org Foundation](https://matrix.org/). It identifies the supported protocol. Matrix User Manager is an independent project.
