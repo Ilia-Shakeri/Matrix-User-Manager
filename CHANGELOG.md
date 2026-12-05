@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Select a running Synapse server in the menu and see the database detected from its configuration.
+- Open database tools before signing in to the Synapse Admin API.
+
 ## [3.1.0] - 2026-12-05
 
 - Group Whiptail actions into account browsing, access changes, and database tools.

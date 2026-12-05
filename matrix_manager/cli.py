@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+from pathlib import PurePosixPath
 import shutil
 import sys
 
@@ -14,7 +15,7 @@ from .docker import Docker, Target
 from .reports import run_report
 from .database import local_postgres_host
 from .transport import ManagerError, validate_url
-from .terminal import Whiptail, confirm, secret, show, text_select
+from .terminal import Whiptail, confirm, safe_text, secret, show, text_select
 
 
 CHANGES = {
@@ -152,8 +153,7 @@ def database_password(db, args, screen=None):
     return None
 
 
-def interactive_database(client, audit, command, sqlite_path, ask, approve, screen):
-    target = client.target
+def interactive_database(target, audit, command, sqlite_path, ask, approve, screen, actor=None):
     db = target.worker("database", sqlite_path=sqlite_path)
     args = argparse.Namespace(
         sqlite_path=sqlite_path, db_password_file=None, db_no_password=False, allow_insecure_db=False,
@@ -174,7 +174,7 @@ def interactive_database(client, audit, command, sqlite_path, ask, approve, scre
     if db["type"] == "postgres" and not local_postgres_host(db["host"]) and db.get("sslmode") != "verify-full":
         approve("Use the configured PostgreSQL connection on a trusted private network?")
         args.allow_insecure_db = True
-    return database_command(target, audit, command, args, db=db, actor=client.actor, screen=screen)
+    return database_command(target, audit, command, args, db=db, actor=actor, screen=screen)
 
 
 def browse(client, screen, search, state):
@@ -209,7 +209,56 @@ def browse(client, screen, search, state):
         page_number += 1
 
 
-def interactive(client, audit, screen, sqlite_path=None):
+def database_label(target, sqlite_path):
+    try:
+        database = target.worker("database", sqlite_path=sqlite_path)
+    except ManagerError as error:
+        if error.kind == "multiple_databases":
+            return "Multiple databases (backup and reports unavailable)"
+        return "Database unavailable (see Database tools)"
+    if database["type"] == "sqlite":
+        return "SQLite: " + PurePosixPath(database["path"]).name
+    return f"PostgreSQL: {database['dbname']}"
+
+
+def select_menu_target(docker, args, screen):
+    if args.container:
+        target = Target.resolve(docker, args.container, args.config)
+        return target, database_label(target, args.sqlite_path)
+    candidates = docker.synapse_candidates()
+    if not candidates:
+        raise ManagerError("No running Synapse container found. Start one or pass --container NAME.", 2)
+    if len(candidates) == 1:
+        target = Target.resolve(docker, candidates[0], args.config)
+        return target, database_label(target, args.sqlite_path)
+
+    targets, labels = {}, {}
+    for index, name in enumerate(candidates, 1):
+        key = str(index)
+        try:
+            target = Target.resolve(docker, name, args.config)
+            label = database_label(target, args.sqlite_path)
+            targets[key] = (target, label)
+            labels[key] = f"{name} | {target.metadata['server_name']} | {label}"
+        except ManagerError:
+            labels[key] = f"{name} | configuration unavailable (try --container and --config)"
+    while True:
+        if screen:
+            choice = screen.choose("Select Synapse", "Choose the server you want to manage.", labels, back="Exit")
+        else:
+            choice = text_select("Select Synapse", {**labels, "0": "Exit"})
+        if choice in (None, "0"):
+            return None
+        if choice in targets:
+            return targets[choice]
+        message = "Choose a listed server with a readable configuration."
+        if screen:
+            screen.view("Target needs attention", message)
+        else:
+            print(message, file=sys.stderr)
+
+
+def interactive(target, audit, args, screen, database_caption):
     actions = {"0": "Exit", "1": "List users", "2": "User details", "3": "Database backup", "4": "Read-only report"}
     actions.update({str(index): CHANGES[action] for index, action in enumerate(CHANGES, 5)})
     changes = {key: actions[key].partition(",")[0].partition(" and ")[0]
@@ -219,14 +268,26 @@ def interactive(client, audit, screen, sqlite_path=None):
         "changes": ("Manage access", changes),
         "database": ("Database tools", {key: actions[key] for key in ("3", "4")}),
     }
-    if screen and (not client.in_container or client.target.shared_network or client.target.metadata["mas"]):
+    if screen and (args.server_url or target.shared_network or target.metadata["mas"]
+                   or not target.metadata["listener_url"]):
         del sections["changes"]
+    client = None
+
+    def account_client():
+        nonlocal client
+        if client is None:
+            token = secret("Synapse administrator token", args.token_file, screen=screen)
+            selected = Accounts(target, token, args.server_url, args.sqlite_path)
+            selected.verify_admin()
+            client = selected
+        return client
+
     section = None
     while True:
         if screen:
             if section is None:
                 menu_items = {key: title for key, (title, _) in sections.items()}
-                section = screen.choose("Main menu", "Arrow keys move. Enter opens.", menu_items, back="Exit")
+                section = screen.choose("Main menu", database_caption, menu_items, back="Exit")
                 if section is None:
                     return
                 continue
@@ -264,20 +325,21 @@ def interactive(client, audit, screen, sqlite_path=None):
                     continue
                 if state not in {"all", "active", "deactivated", "locked"}:
                     raise ManagerError("Unknown account state.", 2)
-                browse(client, screen, search, state)
+                browse(account_client(), screen, search, state)
             elif choice == "2":
-                display(client.info(ask("User ID")))
+                display(account_client().info(ask("User ID")))
             elif choice in ("3", "4"):
                 display(interactive_database(
-                    client, audit, "backup" if choice == "3" else "report", sqlite_path,
-                    ask, screen.confirm if screen else confirm, screen,
+                    target, audit, "backup" if choice == "3" else "report", args.sqlite_path,
+                    ask, screen.confirm if screen else confirm, screen, actor=client.actor if client else None,
                 ))
             elif choice in actions:
                 action = tuple(CHANGES)[int(choice) - 5]
                 user = ask("User ID")
                 admin = action == "create" and agree("Grant administrator access?")
                 external = action == "reactivate" and agree("Use external login?")
-                display(apply_change(client, audit, action, user, admin=admin, external_auth=external, screen=screen))
+                display(apply_change(account_client(), audit, action, user, admin=admin,
+                                     external_auth=external, screen=screen))
             else:
                 print("Choose a listed action.", file=sys.stderr)
         except ManagerError as error:
@@ -301,7 +363,20 @@ def main(argv=None):
             raise ManagerError("Use a nonnegative cursor from the previous page.", 2)
         if args.server_url:
             args.server_url = validate_url(args.server_url)
-        target = Target.resolve(Docker(args.docker_context), args.container, args.config)
+        docker = Docker(args.docker_context)
+        if command == "menu":
+            screen = Whiptail.open(getattr(args, "ui", "auto"), "Choose a Synapse server")
+            selected = select_menu_target(docker, args, screen)
+            if selected is None:
+                return 0
+            target, caption = selected
+            if screen:
+                screen.target = safe_text(target.label)
+            else:
+                print(f"Target: {safe_text(target.label)} | {safe_text(caption)}")
+            interactive(target, audit, args, screen, caption)
+            return 0
+        target = Target.resolve(docker, args.container, args.config)
         if command in ("target", "doctor"):
             result = {
                 "context": target.context, "container": target.container, "configs": target.configs,
@@ -321,15 +396,10 @@ def main(argv=None):
         if command in ("backup", "report"):
             show(database_command(target, audit, command, args), machine=args.json)
             return 0
-        screen = Whiptail.open(getattr(args, "ui", "auto"), target.label) if command == "menu" else None
-        token = secret("Synapse administrator token", args.token_file, screen=screen)
+        token = secret("Synapse administrator token", args.token_file)
         client = Accounts(target, token, args.server_url, args.sqlite_path)
         client.verify_admin()
-        if command == "menu":
-            if not screen:
-                print(f"Target: {target.label} via {client.url}")
-            interactive(client, audit, screen, args.sqlite_path)
-        elif command == "list":
+        if command == "list":
             show(client.list_page(size=args.limit, cursor=args.cursor, search=args.search, state=args.state), machine=args.json)
         elif command == "info":
             show(client.info(args.user, include_private=args.include_private), machine=args.json)

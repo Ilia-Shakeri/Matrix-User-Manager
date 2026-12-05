@@ -16,17 +16,16 @@ A terminal tool for administering Matrix accounts on a self-hosted Synapse serve
 
 ## Quick start
 
-You need Bash, Python 3.10 or later, and access to Docker on Linux or WSL. Use a Synapse administrator token for the menu and account commands. The official Synapse container image includes the Python runtime and YAML module the tool uses to read its configuration.
+You need Bash, Python 3.10 or later, and access to Docker on Linux or WSL. The official Synapse container image includes the Python runtime and YAML module the tool uses to read its configuration.
 
 ```bash
 git clone https://github.com/Ilia-Shakeri/Matrix-User-Manager.git
 cd Matrix-User-Manager
 
-./matrix_user_manager.sh --container synapse doctor
-./matrix_user_manager.sh --container synapse menu
+./matrix_user_manager.sh menu
 ```
 
-Replace `synapse` with your container name. The first command checks the server, listener, and database. The menu prompts for your administrator token and shows the selected server at the top.
+The menu selects a single running Synapse container automatically. If it finds several, choose one by container name, server name, and detected database. The selected server and database appear in the main menu. Account tools ask for a Synapse administrator token when you first open them. Database tools use Docker access and any PostgreSQL credentials needed for the task.
 
 For the keyboard menu on Debian or Ubuntu, install `whiptail` with `sudo apt install whiptail`. The manager uses the text menu if Whiptail is unavailable or the terminal is smaller than 56 columns by 16 rows. Set `menu --ui text` to open it directly.
 

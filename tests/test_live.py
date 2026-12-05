@@ -303,23 +303,24 @@ class LiveAccounts(unittest.TestCase):
         if shutil.which("whiptail"):
             token = stack.token_file.read_bytes()
             status, output = stack.terminal("whiptail", columns=56, rows=16, authentication=False, steps=[
-                (b"Synapse administrator token", token + b"\r"),
-                (b"Database tools", b"\r"),
-                (b"Open account by ID", b"\r"),
-                (b"Name search", b"test-admin\r"),
-                (b"Locked accounts", b"\r"),
-                (f"@{ADMIN}:{DOMAIN}".encode(), b"\r"),
-                (b"Account details", b"\t\r"),
-                (b"Page 1", b"\x1b"),
-                (b"Open account by ID", b"\x1b"),
                 (b"Database tools", b"\x1bOB\x1bOB\r"),
                 (b"Read-only report", b"\x1bOB\r"),
                 (b"SELECT query", b"SELECT name FROM users LIMIT 1\r"),
                 (b'"rows":', b"\t\r"),
                 (b"Read-only report", b"\x1b"),
+                (b"Database tools", b"\r"),
+                (b"Open account by ID", b"\r"),
+                (b"Name search", b"test-admin\r"),
+                (b"Locked accounts", b"\r"),
+                (b"Synapse administrator token", token + b"\r"),
+                (f"@{ADMIN}:{DOMAIN}".encode(), b"\r"),
+                (b"Account details", b"\t\r"),
+                (b"Page 1", b"\x1b"),
+                (b"Open account by ID", b"\x1b"),
                 (b"Database tools", b"\x1b"),
             ])
             self.assertEqual(status, 0)
+            self.assertIn(b"SQLite: homeserver.db", output)
             self.assertIn(b"Account details", output)
             self.assertIn(b'"rows":', output)
             self.assertFalse(token in output, "Token was visible in the terminal transcript.")

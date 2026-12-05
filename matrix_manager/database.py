@@ -40,7 +40,8 @@ def active_sqlite_path(configured, override=None):
 
 def database_settings(config, sqlite_path=None):
     if config.get("databases"):
-        raise ManagerError("Database operations require a single configured Synapse database.", 2)
+        raise ManagerError("Synapse is configured with multiple databases. Backup and reports require one database.",
+                           2, kind="multiple_databases")
     database = config.get("database") or {}
     settings = database.get("args") or {}
     engine = database.get("name")

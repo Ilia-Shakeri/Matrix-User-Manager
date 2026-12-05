@@ -10,7 +10,7 @@ Start with `target` to see the Docker context, Synapse container, server name, c
 ./matrix_user_manager.sh --container synapse target --database
 ```
 
-The tool auto-selects a container when exactly one running container uses an image named `synapse` or `matrix-synapse`. It reads configuration paths from the container's command, then its Synapse environment variables, with `/data/homeserver.yaml` as the default. By default, account requests use a compatible loopback listener inside that container.
+The tool auto-selects a container when exactly one running container uses an image named `synapse` or `matrix-synapse`. With several matches, the menu lists each container, server name, and detected database. Named commands use `--container` in that case. The tool reads configuration paths from the container's command, then its Synapse environment variables, with `/data/homeserver.yaml` as the default. By default, account requests use a compatible loopback listener inside that container.
 
 Put global options before the command.
 
@@ -30,6 +30,8 @@ Run `doctor` to check the resolved configuration, listener, database target, and
 ## Use the keyboard menu
 
 `menu` is the default command. It needs an interactive terminal. The default `--ui auto` and `--ui whiptail` use Whiptail when installed and the terminal has at least 56 columns and 16 rows. Otherwise the manager opens the numbered text menu. Use `--ui text` to open that menu directly.
+
+The main menu shows the detected database before asking for credentials. It requests and remembers a Synapse administrator token when you first use an account action in that session. Backup and reports use the detected database. PostgreSQL asks for the credentials needed for the selected task.
 
 | Key | What it does |
 | --- | --- |
@@ -90,7 +92,7 @@ Keep tokens and passwords in owner-only files with mode `0600` on Linux. For int
   reset-password alice --password-file /secure/new-password --yes
 ```
 
-`target`, `report`, and `backup` can run directly with Docker access and any database credentials needed for the command. The menu still starts with administrator authentication.
+`target`, `report`, and `backup` can run directly with Docker access and any database credentials needed for the command. Account actions in the menu require administrator authentication.
 
 The optional audit log records the operation, target, time, and outcome. Account receipts also identify the operator and target user. Passwords, tokens, and raw SQL stay out of these receipts. Restrict access to this file since it contains account identifiers.
 
