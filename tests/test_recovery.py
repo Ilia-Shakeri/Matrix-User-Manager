@@ -45,10 +45,10 @@ class SavedBackupTests(unittest.TestCase):
             }), encoding="utf-8")
 
             def expand(path):
-                value = Path(path)
-                return str(home.joinpath(*value.parts[1:])) if value.parts[0] == "~" else path
+                self.assertEqual(path.parts[0], "~")
+                return home.joinpath(*path.parts[1:])
 
-            with patch("os.path.expanduser", side_effect=expand):
+            with patch.object(Path, "expanduser", expand):
                 result = verify_saved_backup("~/backup.dump", manifest_path="~/manifest.json")
             self.assertEqual(result["backup"], str(archive))
             self.assertEqual(result["checksum"], "matched")
