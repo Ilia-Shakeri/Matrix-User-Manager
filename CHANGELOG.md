@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [3.2.0] - 2026-12-05
 
 - Select a running Synapse server in the menu and see the database detected from its configuration.
 - Open database tools before signing in to the Synapse Admin API.
