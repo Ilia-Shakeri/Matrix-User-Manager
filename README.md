@@ -33,9 +33,9 @@ For the keyboard menu on Debian or Ubuntu, install `whiptail` with `sudo apt ins
 
 ## Screenshots
 
-The main menu groups account lookups, access changes, and database tools. The bar at the top shows the server and Docker target.
+The v3.3.0 main menu shows the server, Docker target, and detected SQLite database. Use **Change server** to pick another target.
 
-![Whiptail main menu with Browse accounts selected, followed by Manage access and Database tools](assets/whiptail-menu2.png)
+![Whiptail main menu showing SQLite: homeserver.db and the Change server option](assets/whiptail-menu2.png)
 
 Search by name, filter by account state, then open an account directly from the results. Both screens use a local test server.
 
