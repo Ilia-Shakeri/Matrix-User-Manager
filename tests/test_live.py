@@ -391,6 +391,8 @@ class LiveAccounts(unittest.TestCase):
         destination = stack.directory / "archives"
         result = stack.cli("backup", "--directory", str(destination), authentication=False)
         self.assertTrue(result["verified"])
+        checked = stack.cli("verify-backup", result["backup"], "--restore-check", authentication=False)
+        self.assertEqual((checked["checksum"], checked["restore_check"]), ("matched", "passed"))
         with sqlite3.connect(Path(result["backup"])) as restored:
             self.assertEqual(restored.execute("SELECT name FROM users").fetchall(), [(f"@{ADMIN}:{DOMAIN}",)])
         recovered = Stack(self)
@@ -415,6 +417,8 @@ class LiveAccounts(unittest.TestCase):
             "--db-password-file", str(pg_password), "--allow-insecure-db", authentication=False,
         )
         self.assertTrue(archive["verified"])
+        checked = stack.cli("verify-backup", archive["backup"], "--restore-check", authentication=False)
+        self.assertEqual((checked["checksum"], checked["restore_check"]), ("matched", "passed"))
         manifest = json.loads(Path(archive["manifest"]).read_text())
         self.assertEqual(manifest["archive_integrity"], "checked")
         self.assertEqual(manifest["restore_test"], "not_run")

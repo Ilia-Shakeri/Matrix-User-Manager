@@ -6,6 +6,7 @@
 - Open database tools before signing in to the Synapse Admin API.
 - Pick PostgreSQL client tools and an authentication method in the menu, and browse preset reports a page at a time.
 - Continue a Whiptail session in text prompts after a resize and return a failing exit code when a `doctor` check fails.
+- Verify a saved backup against its manifest and optionally check recovery in a disposable SQLite copy or PostgreSQL container.
 
 ## [3.1.0] - 2026-12-05
 

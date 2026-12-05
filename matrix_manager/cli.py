@@ -13,6 +13,7 @@ from .audit import AuditLog
 from .backups import BACKUP_DIRECTORY
 from .dbcommands import database_command, interactive_database
 from .docker import Docker, Target, host_read
+from .recovery import verify_saved_backup
 from .transport import ManagerError, validate_url
 from .terminal import Whiptail, confirm, safe_text, secret, show, text_select
 
@@ -71,6 +72,12 @@ def parser():
     archive.add_argument("--timeout", type=int, default=300, help="Seconds per backup or verification step")
     archive.add_argument("--pg-container", help="Container with pg_dump and pg_restore instead of host tools")
     archive.add_argument("--db-user", help="Override the configured Synapse PostgreSQL backup role")
+    verify = commands.add_parser("verify-backup", help="Check an archive against its saved manifest")
+    verify.add_argument("archive", help="Path to the backup archive")
+    verify.add_argument("--manifest", help="Path to the manifest, defaulting to ARCHIVE.json")
+    verify.add_argument("--restore-check", action="store_true", help="Check a disposable restore of a trusted backup")
+    verify.add_argument("--timeout", type=int, default=300, help="Seconds per restore step")
+    verify.add_argument("--pg-major", type=int, help="PostgreSQL major version for the disposable restore")
     for operation in (report, archive):
         operation.add_argument("--allow-insecure-db", action="store_true", help="Allow unverified PostgreSQL transport on a trusted private network")
         auth = operation.add_mutually_exclusive_group()
@@ -203,10 +210,12 @@ def interactive(target, audit, args, screen, database_caption):
     actions.update({str(index): CHANGES[action] for index, action in enumerate(CHANGES, 5)})
     changes = {key: actions[key].partition(",")[0].partition(" and ")[0]
                for key in actions if int(key) >= 5}
+    verify_choice = str(5 + len(CHANGES))
+    actions[verify_choice] = "Verify saved backup"
     sections = {
         "accounts": ("Browse accounts", {"1": "Find accounts", "2": "Open account by ID"}),
         "changes": ("Manage access", changes),
-        "database": ("Database tools", {key: actions[key] for key in ("3", "4")}),
+        "database": ("Database tools", {key: actions[key] for key in ("3", "4", verify_choice)}),
     }
     if screen and (args.server_url or target.shared_network or target.metadata["mas"]
                    or not target.metadata["listener_url"]):
@@ -275,6 +284,12 @@ def interactive(target, audit, args, screen, database_caption):
                 )
                 if result is not None:
                     display(result)
+            elif choice == verify_choice:
+                archive = ask("Backup archive path").strip()
+                if not archive:
+                    raise ManagerError("Enter the backup archive path.", 2)
+                check_restore = agree("Run a disposable restore check for this trusted backup?")
+                display(verify_saved_backup(archive, restore_check=check_restore, docker=target.docker))
             elif choice in actions:
                 action = tuple(CHANGES)[int(choice) - 5]
                 user = ask("User ID")
@@ -308,6 +323,11 @@ def main(argv=None):
         if args.server_url:
             args.server_url = validate_url(args.server_url)
         docker = Docker(args.docker_context)
+        if command == "verify-backup":
+            result = verify_saved_backup(args.archive, manifest_path=args.manifest, restore_check=args.restore_check,
+                                         timeout=args.timeout, pg_major=args.pg_major, docker=docker)
+            show(result, machine=args.json)
+            return 0
         if command == "menu":
             screen = Whiptail.open(getattr(args, "ui", "auto"), "Choose a Synapse server")
             selected = select_menu_target(docker, args, screen)
