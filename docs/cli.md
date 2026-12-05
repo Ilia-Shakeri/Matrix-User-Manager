@@ -25,11 +25,13 @@ Put global options before the command.
 | `--audit-log PATH` | Append operation receipts to a private JSON Lines file. |
 | `--json` | Write one JSON result to stdout for a named command. |
 
-Run `doctor` to check the resolved configuration, listener, database target, and PostgreSQL client tools. It reports connectivity without printing credentials.
+Run `doctor` to check the resolved configuration, listener, database target, and PostgreSQL client tools. Add `--check-database` to open the configured database read-only and check the Synapse schema. It returns a nonzero code when a check fails and prints no credentials. Use `--allow-insecure-db` with the database check only for a trusted private PostgreSQL network.
 
 ## Use the keyboard menu
 
 `menu` is the default command. It needs an interactive terminal. The default `--ui auto` and `--ui whiptail` use Whiptail when installed and the terminal has at least 56 columns and 16 rows. Otherwise the manager opens the numbered text menu. Use `--ui text` to open that menu directly.
+
+If you shrink an open Whiptail session, press **Esc** to continue at the same prompt in text mode. Later prompts use Whiptail again when the terminal fits.
 
 The main menu shows the detected database before asking for credentials. It requests and remembers a Synapse administrator token when you first use an account action in that session. Backup and reports use the detected database. PostgreSQL asks for the credentials needed for the selected task.
 

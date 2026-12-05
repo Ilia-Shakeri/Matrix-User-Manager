@@ -6,6 +6,8 @@
 
 Run `doctor` in the Docker context used to administer Synapse. Confirm the container name, server name, configuration, and database. For account changes, use the listener in the selected container. Give Docker access only to operators who already have permission to administer the container and its data.
 
+Add `--check-database` to also verify a read-only connection and the Synapse schema. A failing check gives a nonzero exit code. Before using a trusted private PostgreSQL network, read the [database guide](database.md).
+
 Sign in to Synapse as an administrator on a trusted client and use its access token from that session. An automation should use a dedicated administrator session. Store its token in an owner-only file and pass `--token-file`. Rotate the token when operator access changes. Keep a second active administrator session available for recovery.
 
 Coordinate account changes with operators using other tools. Manager instances sharing one Synapse container take the same lock, and the acting administrator is rechecked while it is held. During recovery, inspect the account and recent audit receipts before resetting, disabling, or reactivating it.

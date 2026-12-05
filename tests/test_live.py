@@ -200,7 +200,11 @@ class Stack:
                     with suppress(OSError):
                         buffer += os.read(master, 8192)
                 if step and (start := buffer.find(step[0], position)) != -1:
-                    os.write(master, step[1])
+                    keys = step[1]
+                    if isinstance(keys, tuple):
+                        width, height, keys = keys
+                        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
+                    os.write(master, keys)
                     position = start + len(step[0])
                     step = next(pending, None)
                 done, status = os.waitpid(pid, os.WNOHANG)
@@ -353,6 +357,18 @@ class LiveAccounts(unittest.TestCase):
         self.assertIn(b"Cancelled.", output)
         stack.cli("info", "new-member", expected=4)
 
+    @unittest.skipUnless(shutil.which("whiptail"), "requires Whiptail")
+    def test_whiptail_resumes_in_text_after_resize(self):
+        stack = Stack(self)
+        stack.start()
+        status, output = stack.terminal("whiptail", authentication=False, steps=[
+            (b"Database tools", (40, 14, b"\x1b")),
+            (b"Choice:", b"0\n"),
+        ])
+        self.assertEqual(status, 0)
+        self.assertIn(b"SQLite: homeserver.db", output)
+        self.assertIn(b"0. Exit", output)
+
     def test_account_mutations_share_one_container_lock(self):
         stack = Stack(self)
         stack.start()
@@ -368,6 +384,8 @@ class LiveAccounts(unittest.TestCase):
     def test_sqlite_report_and_online_backup(self):
         stack = Stack(self)
         stack.start()
+        doctor = stack.cli("doctor", "--check-database", authentication=False)
+        self.assertEqual(doctor["checks"]["database_connection"], "reachable")
         report = stack.cli("report", "SELECT name, admin FROM users WHERE admin = 1", authentication=False)
         self.assertEqual(report["rows"], [[f"@{ADMIN}:{DOMAIN}", 1]])
         destination = stack.directory / "archives"

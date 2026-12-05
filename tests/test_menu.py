@@ -1,9 +1,11 @@
 from types import SimpleNamespace
+from contextlib import redirect_stdout
+from io import StringIO
 import unittest
 from unittest.mock import Mock, patch
 
 from matrix_manager.audit import AuditLog
-from matrix_manager.cli import database_label, select_menu_target
+from matrix_manager.cli import database_label, main, select_menu_target
 from matrix_manager.database import database_settings
 from matrix_manager.dbcommands import choose_backup_client, interactive_database
 from matrix_manager.transport import ManagerError
@@ -86,3 +88,15 @@ class GuidedDatabaseTests(unittest.TestCase):
         self.assertIsNone(second.kwargs["password"])
         self.assertEqual(screen.view.call_args_list[0].kwargs["button"], "Next page")
         self.assertEqual(screen.view.call_args_list[1].kwargs["button"], "Back")
+
+
+class DoctorTests(unittest.TestCase):
+    def test_doctor_prints_checks_and_returns_failure_for_a_broken_database(self):
+        target = Mock(context="fixture", container="synapse", configs=["/data/homeserver.yaml"],
+                      shared_network=False, metadata={"listener_url": "http://127.0.0.1:8008"})
+        target.worker.return_value = {
+            "listener": "reachable", "database": {"error": {"code": 2}}, "database_connection": "not_checked",
+        }
+        with patch("matrix_manager.cli.Target.resolve", return_value=target), redirect_stdout(StringIO()) as output:
+            self.assertEqual(main(["--json", "doctor"]), 2)
+        self.assertIn('"database": {"error": {"code": 2}}', output.getvalue())

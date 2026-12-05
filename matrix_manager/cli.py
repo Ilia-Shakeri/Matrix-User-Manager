@@ -12,7 +12,7 @@ from .accounts import Accounts
 from .audit import AuditLog
 from .backups import BACKUP_DIRECTORY
 from .dbcommands import database_command, interactive_database
-from .docker import Docker, Target
+from .docker import Docker, Target, host_read
 from .transport import ManagerError, validate_url
 from .terminal import Whiptail, confirm, safe_text, secret, show, text_select
 
@@ -50,7 +50,10 @@ def parser():
     menu.add_argument("--ui", choices=("auto", "text", "whiptail"), default="auto")
     target = commands.add_parser("target", help="Show the resolved Docker container and server")
     target.add_argument("--database", action="store_true", help="Include the configured database target")
-    commands.add_parser("doctor", help="Check the selected configuration, listener and client tools")
+    doctor = commands.add_parser("doctor", help="Check the selected configuration, listener and client tools")
+    doctor.add_argument("--check-database", action="store_true", help="Open the configured database read-only")
+    doctor.add_argument("--allow-insecure-db", action="store_true",
+                        help="Allow the database check on a trusted private PostgreSQL network")
     users = commands.add_parser("list", help="Show a page of users")
     users.add_argument("--search")
     users.add_argument("--state", choices=("all", "active", "deactivated", "locked"), default="all")
@@ -288,6 +291,8 @@ def interactive(target, audit, args, screen, database_caption):
                     screen.view("Action needs attention", str(error) + detail)
             else:
                 print(str(error), file=sys.stderr)
+                if error.result:
+                    show(error.result, file=sys.stderr)
 
 
 def main(argv=None):
@@ -322,12 +327,28 @@ def main(argv=None):
                 "server_url": args.server_url or target.metadata["listener_url"], **target.metadata,
             }
             if command == "doctor":
+                if args.allow_insecure_db and not args.check_database:
+                    raise ManagerError("Use --allow-insecure-db with --check-database.", 2)
                 result["python"] = sys.version.split()[0]
                 result["local_postgres_client"] = {name: bool(shutil.which(name))
                                                    for name in ("psql", "pg_dump", "pg_restore")}
                 result["account_changes"] = ("container_listener" if target.metadata["listener_url"]
                                              and not target.shared_network else "unavailable")
-                result["checks"] = target.worker("doctor", sqlite_path=args.sqlite_path)
+                checks = target.worker("doctor", sqlite_path=args.sqlite_path, check_database=args.check_database,
+                                       allow_insecure_db=args.allow_insecure_db)
+                if args.server_url:
+                    try:
+                        reply = host_read({"url": args.server_url, "method": "GET",
+                                           "path": "/_matrix/client/versions", "timeout": 5})
+                        checks["listener"] = "reachable" if reply["status"] == 200 else "unexpected_response"
+                    except ManagerError as error:
+                        checks["listener"] = error.kind
+                result["checks"] = checks
+                show(result, machine=args.json)
+                for check in (checks["database"], checks["database_connection"]):
+                    if isinstance(check, dict) and "error" in check:
+                        return check["error"]["code"]
+                return int(checks["listener"] != "reachable")
             elif args.database:
                 result["database"] = target.worker("database", sqlite_path=args.sqlite_path)
             show(result, machine=args.json)

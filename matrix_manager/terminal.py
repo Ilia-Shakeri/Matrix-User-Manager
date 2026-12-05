@@ -24,6 +24,7 @@ PALETTE = (
     "actlistbox=black,cyan sellistbox=black,cyan actsellistbox=black,cyan "
     "textbox=lightgray,black acttextbox=lightgray,black"
 )
+RESIZED = object()
 
 
 def safe_text(value):
@@ -113,7 +114,7 @@ class Whiptail:
     def dimensions(self):
         columns, rows = terminal_dimensions()
         if columns < 56 or rows < 16:
-            raise ManagerError("Enlarge the terminal to 56 by 16 or use menu --ui text.", 2)
+            return None
         return min(columns - 6, 90), min(rows - 3, 26)
 
     def dialog(self, title, widget, label, width, height, *arguments, options=(), cancel_on_escape=False):
@@ -130,6 +131,8 @@ class Whiptail:
             raise ManagerError("Could not open Whiptail. Use menu --ui text.") from None
         if result.returncode == 0:
             return result.stderr.decode("utf-8", errors="replace")
+        if self.dimensions() is None:
+            return RESIZED
         if result.returncode == 255 and cancel_on_escape:
             raise ManagerError("Cancelled.", 3)
         if result.returncode in (1, 255):
@@ -137,46 +140,66 @@ class Whiptail:
         raise ManagerError("Whiptail could not display this dialog. Resize the terminal or use menu --ui text.")
 
     def choose(self, title, prompt, choices, *, back="Back"):
-        width, maximum = self.dimensions()
-        lines = max(1, min(len(choices), maximum - 9))
-        height = 9 + lines
-        items = [item for key, label in choices.items() for item in (key, safe_text(label))]
-        return self.dialog(title, "--menu", safe_text(prompt), width, height, str(lines), *items,
-                           options=("--notags", "--ok-button", "Open", "--cancel-button", back))
+        size = self.dimensions()
+        if size:
+            width, maximum = size
+            lines = max(1, min(len(choices), maximum - 9))
+            items = [item for key, label in choices.items() for item in (key, safe_text(label))]
+            answer = self.dialog(title, "--menu", safe_text(prompt), width, 9 + lines, str(lines), *items,
+                                 options=("--notags", "--ok-button", "Open", "--cancel-button", back))
+            if answer is not RESIZED:
+                return answer
+        return choose_option(None, title, prompt, choices, back=back)
 
     def ask(self, title, prompt, *, hidden=False):
-        width, maximum = self.dimensions()
         label = safe_text(prompt)
-        height = min(maximum, max(9, 7 + len(textwrap.wrap(label, width - 8))))
-        widget = "--passwordbox" if hidden else "--inputbox"
-        answer = self.dialog(title, widget, label, width, height, options=("--cancel-button", "Back",))
-        if answer is None:
-            raise ManagerError("Cancelled.", 3)
-        return answer
+        size = self.dimensions()
+        if size:
+            width, maximum = size
+            height = min(maximum, max(9, 7 + len(textwrap.wrap(label, width - 8))))
+            widget = "--passwordbox" if hidden else "--inputbox"
+            answer = self.dialog(title, widget, label, width, height, options=("--cancel-button", "Back",))
+            if answer is None:
+                raise ManagerError("Cancelled.", 3)
+            if answer is not RESIZED:
+                return answer
+        return secret(label) if hidden else input(label + ": ")
 
     def agree(self, title, prompt, *, yes="Yes", no="No"):
-        width, maximum = self.dimensions()
         label = safe_text(prompt)
-        requested = max(9, 6 + len(textwrap.wrap(label, width - 8)))
-        options = ("--defaultno", "--yes-button", yes, "--no-button", no)
-        if requested > maximum:
-            options += ("--scrolltext",)
-        return self.dialog(title, "--yesno", label, width, min(maximum, requested), options=options,
-                           cancel_on_escape=True) is not None
+        size = self.dimensions()
+        if size:
+            width, maximum = size
+            requested = max(9, 6 + len(textwrap.wrap(label, width - 8)))
+            options = ("--defaultno", "--yes-button", yes, "--no-button", no)
+            if requested > maximum:
+                options += ("--scrolltext",)
+            answer = self.dialog(title, "--yesno", label, width, min(maximum, requested), options=options,
+                                 cancel_on_escape=True)
+            if answer is not RESIZED:
+                return answer is not None
+        return input(label + " [y/N]: ").strip().lower() in ("y", "yes")
 
     def confirm(self, prompt):
         if not self.agree("Confirm action", prompt, yes="Confirm", no="Back"):
             raise ManagerError("Cancelled.", 3)
 
     def view(self, title, text, *, button="Back"):
-        width, maximum = self.dimensions()
-        lines = [line for value in text.split("\n")
-                 for line in (textwrap.wrap(safe_text(value), width - 6, replace_whitespace=False) or [""])]
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8") as output:
-            output.write("\n".join(lines) + "\n")
-            output.flush()
-            return self.dialog(title, "--textbox", output.name, width, min(maximum, max(9, len(lines) + 5)),
-                               options=("--scrolltext", "--ok-button", button)) is not None
+        safe_lines = list(map(safe_text, text.split("\n")))
+        size = self.dimensions()
+        if size:
+            width, maximum = size
+            lines = [line for value in safe_lines
+                     for line in (textwrap.wrap(value, width - 6, replace_whitespace=False) or [""])]
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8") as output:
+                output.write("\n".join(lines) + "\n")
+                output.flush()
+                answer = self.dialog(title, "--textbox", output.name, width, min(maximum, max(9, len(lines) + 5)),
+                                     options=("--scrolltext", "--ok-button", button))
+                if answer is not RESIZED:
+                    return answer is not None
+        print("\n".join([title, *safe_lines]), flush=True)
+        return not input(f"Enter for {button.lower()}, q to go back: ").strip()
 
 
 def text_select(title, options):
@@ -186,13 +209,13 @@ def text_select(title, options):
     return input("Choice: ").strip()
 
 
-def choose_option(screen, title, prompt, options):
+def choose_option(screen, title, prompt, options, *, back="Back"):
     if screen:
-        return screen.choose(title, prompt, options)
+        return screen.choose(title, prompt, options, back=back)
     numbered = {str(index): key for index, key in enumerate(options, 1)}
     labels = {index: safe_text(options[key]) for index, key in numbered.items()}
     while True:
-        choice = text_select(f"{title}\n{prompt}", {**labels, "0": "Back"})
+        choice = text_select(f"{title}\n{safe_text(prompt)}", {**labels, "0": back})
         if choice == "0":
             return None
         if choice in numbered:
